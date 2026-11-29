@@ -238,18 +238,19 @@ Feature: Check the PHP compatibility of a site's code
   Scenario: A WP_CONTENT_DIR outside the WordPress directory is scanned, and PHP beside it too
     Given the compat-scanner image is available
     And the site "bh-site-command-188.test" exists, created with "--type=wp"
-    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/htdocs/content/plugins/compat-fixture/compat-fixture.php"
+    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/content/plugins/compat-fixture/compat-fixture.php"
     And I write "<?php\n$f = create_function( '', 'return 1;' );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/adminer.php"
-    And I make everything under "{SITES_DIR}/bh-site-command-188.test/app/htdocs/content" readable by everyone
+    And I make everything under "{SITES_DIR}/bh-site-command-188.test/app/content" readable by everyone
     And I make everything under "{SITES_DIR}/bh-site-command-188.test/app/adminer.php" readable by everyone
-    # Before wp-settings.php is loaded, where WordPress reads it.
-    When I run 'sed -i "s#^require_once ABSPATH#define( \"WP_CONTENT_DIR\", __DIR__ . \"/htdocs/content\" );\nrequire_once ABSPATH#" {SITES_DIR}/bh-site-command-188.test/app/wp-config.php'
+    # app/content, beside app/htdocs; defined before wp-settings.php is loaded, where WordPress reads it.
+    When I run 'sed -i "s#^require_once ABSPATH#define( \"WP_CONTENT_DIR\", __DIR__ . \"/content\" );\nrequire_once ABSPATH#" {SITES_DIR}/bh-site-command-188.test/app/wp-config.php'
     Then the command should succeed
-    When I run 'bin/ee site php-compat bh-site-command-188.test --php=8.4 --format=json'
+    When I run 'bin/ee site php-compat bh-site-command-188.test --php=8.4 --format=json --output={TMP}/188.json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    And STDOUT should match "/"errors":[2-9]/"
+    And the file "{TMP}/188.json" should contain ""file":"adminer.php""
+    And the file "{TMP}/188.json" should contain ""file":"plugins/compat-fixture/compat-fixture.php""
     And the JSON field "checked.dir" in STDOUT should be "{SITES_DIR}/bh-site-command-188.test/app"
     And the docker container "ee-php-compat-bh-site-command-188.test" should not exist
 
@@ -311,8 +312,7 @@ Feature: Check the PHP compatibility of a site's code
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel/bh-site-command-191.test" should not exist
     And STDERR should contain "Stopped the running php-compat check of bh-site-command-191.test; the delete goes on."
     When I wait up to 120 seconds for the background command to finish
-    # Stopped by the delete, or done just before it.
-    Then STDOUT should match "/"status":"(cancelled|ok)"/"
+    Then the JSON field "status" in STDOUT should be "cancelled"
 
   Scenario: A hangup doesn't stop a running check
     Given the compat-scanner image is available
