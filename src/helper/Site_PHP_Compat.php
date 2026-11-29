@@ -137,6 +137,9 @@ class Site_PHP_Compat {
 	/** nginx's own root variables at the start of a path: they keep PHP under the root. */
 	const NGINX_ROOT_VARS = '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/';
 
+	/** The nginx container's conf directory, where config/nginx/ is mounted and a relative include resolves. */
+	const NGINX_CONF = '/usr/local/openresty/nginx/conf';
+
 	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
 	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
 
@@ -1465,8 +1468,9 @@ class Site_PHP_Compat {
 
 	/**
 	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
-	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder, or a
-	 * root, PHP script path or include_path can lead PHP out of the `current` link of the path sent.
+	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder,
+	 * config/nginx/ includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the `current`
+	 * link of the path sent.
 	 *
 	 * @param object $site_data Site record.
 	 *
@@ -1495,6 +1499,8 @@ class Site_PHP_Compat {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
+					// A file outside config/nginx/ isn't read here, and may route PHP into any release.
+					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0] ) );
 					$path = self::path_of( $name, $args );
 					if ( null !== $path ) {
 						$paths[] = [ $path, self::live_prefix( $path ) ];
@@ -1680,6 +1686,17 @@ class Site_PHP_Compat {
 		$path = preg_replace( '#/(?:\.?/)+#', '/', $value );
 
 		return 1 === preg_match( '#/var/www/(?:[^/\s$]+/)*releases(?:/|$|[^\w.-])#m', $path );
+	}
+
+	/**
+	 * @param string $file An nginx include's argument.
+	 *
+	 * @return bool Whether it can name a file outside config/nginx/.
+	 */
+	protected static function outside_nginx_conf( $file ) {
+		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
+
+		return preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( self::container_path( $path ), self::NGINX_CONF . '/' );
 	}
 
 	/**
