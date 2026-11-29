@@ -1025,7 +1025,9 @@ class Site_PHP_Compat {
 		];
 		foreach ( $dirs as $dir => $suffix ) {
 			$mounted = preg_grep( '#^' . preg_quote( $dir, '#' ) . '/[^/]+$#', array_keys( $mounts ) );
-			$names   = array_merge( self::entries( self::config_host_path( $mounts, $dir ) ), array_map( 'basename', $mounted ) );
+			$names   = array_unique( array_merge( self::entries( self::config_host_path( $mounts, $dir ) ), array_map( 'basename', $mounted ) ) );
+			// PHP's conf.d scan and FPM's include glob both load in byte order, and the last short_open_tag wins.
+			sort( $names, SORT_STRING );
 			foreach ( $names as $name ) {
 				if ( substr( $name, -strlen( $suffix ) ) === $suffix ) {
 					$files[ "$dir/$name" ] = self::config_host_path( $mounts, "$dir/$name" );
