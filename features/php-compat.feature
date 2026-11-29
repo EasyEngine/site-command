@@ -237,6 +237,7 @@ Feature: Check the PHP compatibility of a site's code
     And STDERR should contain "EE's record of bh-site-command-185.test has /var/www/htdocs as its public directory, but nginx serves /var/www/htdocs/current"
     # EE's own admin-tools.conf and the stock nginx files leave nginx's root sure.
     And STDERR should not contain "Couldn't read config/nginx/"
+    And STDERR should not contain "can lead into another release"
     When I run 'cd {SITES_DIR}/bh-site-command-185.test/app/htdocs && {EE} site php-compat --php=8.4 --estimate --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
@@ -276,6 +277,30 @@ Feature: Check the PHP compatibility of a site's code
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+
+  @wp
+  Scenario: An nginx include of a file outside config/nginx/ checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-198.test" exists, created with "--type=wp --public-dir=current"
+    # A release layout: current links to releases/2, releases/1 is an old release with an error.
+    When I run 'cd {SITES_DIR}/bh-site-command-198.test/app/htdocs && mkdir releases && mv current releases/2 && cp -a releases/2 releases/1 && ln -s /var/www/htdocs/releases/2 current'
+    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n * Version: 1.0\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1/wp-content/plugins/compat-fixture/compat-fixture.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1/wp-content/plugins/compat-fixture" readable by everyone
+    And I run 'bin/ee site php-compat bh-site-command-198.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "errors" in STDOUT should be "0"
+    And the JSON field "checked.excluded_old_releases" in STDOUT should contain "releases/1"
+    And STDERR should not contain "can lead into another release"
+    # nginx reads this file from /var/www, so it may route PHP into any release.
+    When I write "# routes\n" to the file "{SITES_DIR}/bh-site-command-198.test/app/site-routing.conf"
+    And I write "include /var/www/site-routing.conf;\n" to the file "{SITES_DIR}/bh-site-command-198.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-198.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "errors" in STDOUT should be "1"
+    And the JSON field "checked.excluded_old_releases" in STDOUT should be "[]"
+    And STDERR should contain "The nginx or PHP config of bh-site-command-198.test has a path that can lead into another release, so every release is checked."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
     Given the compat-scanner image is available

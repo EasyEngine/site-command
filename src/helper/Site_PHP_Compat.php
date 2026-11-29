@@ -1485,6 +1485,7 @@ class Site_PHP_Compat {
 		$paths     = [];
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
+		$mounts    = $this->nginx_mounts( $dir );
 		$sure      = ! $outside;
 		$main_conf = realpath( "$dir/conf.d/main.conf" );
 		foreach ( $files as $file ) {
@@ -1494,12 +1495,12 @@ class Site_PHP_Compat {
 			}
 			$read = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main ) {
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main, $dir, $files, $mounts ) {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
 					// A file outside config/nginx/ isn't read here, and may route PHP into any release.
-					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0] ) );
+					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0], $dir, $files, $mounts ) );
 					$path = self::path_of( $name, $args );
 					if ( null !== $path ) {
 						$paths[] = [ $path, self::live_prefix( $path ) ];
@@ -1688,14 +1689,65 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string $file An nginx include's argument.
+	 * @param string   $file   An nginx include's argument.
+	 * @param string   $dir    The site's config/nginx/.
+	 * @param string[] $files  files_under( $dir ).
+	 * @param string[] $mounts nginx_mounts( $dir ).
 	 *
-	 * @return bool Whether it can name a file outside config/nginx/.
+	 * @return bool Whether it can name a file that isn't read from config/nginx/.
 	 */
-	protected static function outside_nginx_conf( $file ) {
+	protected static function outside_nginx_conf( $file, $dir, array $files, array $mounts ) {
 		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
+		$path = preg_replace( '#/\.(?=/|$)#', '', self::container_path( $path ) );
+		if ( preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
+			return true;
+		}
+		// nginx globs with * ? [, and a missing plain include fails `nginx -t` unless a mount brings it in.
+		$literal = preg_replace( '/[*?[].*/s', '', $path );
+		if ( $literal === $path && ! in_array( realpath( $dir . substr( $path, strlen( self::NGINX_CONF ) ) ), $files, true ) ) {
+			return true;
+		}
+		foreach ( $mounts as $dst ) {
+			if ( 0 === strpos( "$dst/", $literal ) || 0 === strpos( $literal, "$dst/" ) ) {
+				return true;
+			}
+		}
 
-		return preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( self::container_path( $path ), self::NGINX_CONF . '/' );
+		return false;
+	}
+
+	/**
+	 * A mount below the nginx conf directory leaves only an empty mount point in config/nginx/, so its files aren't read.
+	 *
+	 * @param string $dir The site's config/nginx/.
+	 *
+	 * @return string[] Destinations of the nginx container's mounts, except where one brings in the same place in $dir.
+	 */
+	protected function nginx_mounts( $dir ) {
+		$site    = 'label=io.easyengine.site=' . $this->site;
+		$ps      = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
+		$ids     = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
+		$inspect = $ids ? $this->docker( array_merge( [ 'docker', 'inspect', '--format', '{{json .Mounts}}' ], $ids ), 60 ) : $ps;
+		$lists   = [];
+		foreach ( preg_split( '/\n/', trim( $inspect['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
+			$lists[] = json_decode( $line, true );
+		}
+		if ( 0 !== $ps['code'] || count( $lists ) !== count( $ids ) || in_array( null, $lists, true ) ) {
+			// Unknown mounts may hold any file nginx includes.
+			return [ self::NGINX_CONF ];
+		}
+		$dsts = [];
+		foreach ( $lists as $mounts ) {
+			foreach ( $mounts as $mount ) {
+				$dst = self::container_path( (string) ( $mount['Destination'] ?? '' ) );
+				$src = realpath( (string) ( $mount['Source'] ?? '' ) );
+				if ( false === $src || realpath( $dir . substr( $dst, strlen( self::NGINX_CONF ) ) ) !== $src ) {
+					$dsts[] = $dst;
+				}
+			}
+		}
+
+		return $dsts;
 	}
 
 	/**

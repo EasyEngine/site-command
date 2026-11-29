@@ -233,6 +233,7 @@ Every scan scenario needs core's `img-versions.json` to pin `easyengine/compat-s
 | `short_open_tag` from the site's conf.d and a pool's `php_admin_flag` decides whether short-tag code is checked | covered | compat: short_open_tag from the site's PHP config decides whether short-tag code is checked |
 | A WP_CONTENT_DIR outside the WordPress directory and PHP beside WordPress are scanned | covered @wp | compat: A WP_CONTENT_DIR outside the WordPress directory is scanned, and PHP beside it too |
 | A large geo file in the site's nginx config doesn't stop the check | covered @wp | compat: A large geo file in the site's nginx config doesn't stop the check |
+| An old release is left out when nginx serves `current`; an nginx include of a file outside `config/nginx/` checks every release | covered @wp | compat: An nginx include of a file outside config/nginx/ checks every release |
 | `--output`: root-owned 0600, replaces an existing file, same fields as the summary, `report`/`report_bytes` | covered | compat: --output writes a root-owned 0600 report... |
 | `--output` in a directory another user owns | covered | compat: --output may be a directory another user owns |
 | No finding text in ee.log | covered | compat: ee.log holds no finding text after a check with findings |
@@ -253,7 +254,7 @@ DB and container migrations under `migrations/` (core upgrade flow), the AcmePhp
 
 ## Coverage estimate
 
-Counting the rows above as items: 143 items, 108 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 75% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
+Counting the rows above as items: 144 items, 109 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
 
 ## Known bugs left out
 
