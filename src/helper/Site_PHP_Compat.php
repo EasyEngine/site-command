@@ -33,8 +33,7 @@ class Site_PHP_Compat {
 	// The scanner interface this code reads (env, report keys), as the image's label states it.
 	const CONTRACT_LABEL = 'io.easyengine.compat-scanner.contract';
 	const CONTRACT       = '2';
-	// How long --cancel and delete wait for a stopped check to clean up and release the site lock; a request older than
-	// twice this belongs to no waiting --cancel.
+	// How long --cancel and delete wait for a stopped check to let go of the site lock; a request twice as old has no --cancel waiting.
 	const CANCEL_WAIT = 60;
 	const STDOUT_MAX     = 1048576;
 	const STDERR_MAX     = 65536;
@@ -1863,7 +1862,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Every assignment of the settings that load or change code, short_open_tag, and FPM's include= and security.limit_extensions, in file order.
+	 * Every assignment of the settings that load or change code, short_open_tag, FPM's include= and security.limit_extensions.
 	 *
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
@@ -3066,8 +3065,7 @@ class Site_PHP_Compat {
 		$newest   = $branches[0];
 		$oldest   = end( $branches );
 		if ( version_compare( $branch, $newest, '>' ) ) {
-			// WordPress doesn't drop a newer PHP within its support window, but may raise its floor: a newer branch supports
-			// what the newest row does only when moving up from the PHP the site runs now.
+			// WordPress may raise its PHP floor but keeps a newer PHP: a newer branch is trusted only when moving up from the site's PHP.
 			list( $low, $high ) = self::WP_PHP_SUPPORT[ $newest ];
 			if ( self::in_range( $target, $low, $high ) ) {
 				if ( null !== $current && version_compare( $target, $current, '>=' ) ) {
