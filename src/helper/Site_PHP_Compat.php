@@ -1710,8 +1710,14 @@ class Site_PHP_Compat {
 			return $this->doc( 'tool_error', 'a restore of the site is running' );
 		}
 		// Also stops a check still before its container; each --cancel adds its own token, so only those a check took say cancelled.
-		$token = bin2hex( random_bytes( 8 ) );
-		if ( ! @file_put_contents( $marker, "$token\n", FILE_APPEND ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- tool_error.
+		$token   = bin2hex( random_bytes( 8 ) );
+		$written = self::with_request_lock(
+			$marker,
+			function () use ( $marker, $token ) {
+				return @file_put_contents( $marker, "$token\n", FILE_APPEND ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- tool_error.
+			}
+		);
+		if ( ! $written ) {
 			return $this->doc( 'tool_error', 'could not write the cancel request' );
 		}
 		$this->own_request                 = [ $marker, $site_dir ];
@@ -1804,11 +1810,38 @@ class Site_PHP_Compat {
 		if ( null === $this->cancel_marker ) {
 			return;
 		}
-		clearstatcache( true, $this->cancel_marker );
-		$written = @filemtime( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
-		if ( false !== $written && time() - $written > 2 * self::CANCEL_WAIT ) {
-			@unlink( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		$marker = $this->cancel_marker;
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker ) {
+				clearstatcache( true, $marker );
+				$written = @filemtime( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+				if ( false !== $written && time() - $written > 2 * self::CANCEL_WAIT ) {
+					@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				}
+			}
+		);
+	}
+
+	/**
+	 * Runs $job holding the lock every write, take and stale drop of a cancel request holds, so no token goes to a file already gone.
+	 *
+	 * @param string   $marker cancel_path().
+	 * @param callable $job    Called with the lock held.
+	 *
+	 * @return mixed What $job returns.
+	 */
+	protected static function with_request_lock( $marker, callable $job ) {
+		$dir = @fopen( dirname( $marker ), 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unlocked then.
+		if ( false !== $dir ) {
+			flock( $dir, LOCK_EX );
 		}
+		$result = $job();
+		if ( false !== $dir ) {
+			fclose( $dir );
+		}
+
+		return $result;
 	}
 
 	/**
@@ -1838,14 +1871,18 @@ class Site_PHP_Compat {
 	 * Add the tokens of the cancel request this run stopped for to .taken: each waiting --cancel whose token is in it reads that as "stopped".
 	 */
 	protected function take_request() {
-		// Renamed first, so a token written meanwhile stays a new request; appended, so tokens a --cancel hasn't read yet stay.
-		$took = "{$this->cancel_marker}~" . getmypid();
-		if ( @rename( $this->cancel_marker, $took ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
-			$tokens = (string) file_get_contents( $took );
-			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unwritten, the waiting --cancel says not_running.
-			@file_put_contents( "{$this->cancel_marker}.taken", $tokens, FILE_APPEND );
-			unlink( $took );
-		}
+		$marker = $this->cancel_marker;
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker ) {
+				$tokens = @file_get_contents( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
+				// Appended, so tokens a --cancel hasn't read yet stay.
+				if ( false !== $tokens && @unlink( $marker ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+					// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unwritten, the waiting --cancel says not_running.
+					@file_put_contents( "$marker.taken", $tokens, FILE_APPEND );
+				}
+			}
+		);
 		$this->cancel_marker = null;
 	}
 
