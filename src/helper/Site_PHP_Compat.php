@@ -126,6 +126,9 @@ class Site_PHP_Compat {
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
 	// The extensions the scanner reads as code (compat-scanner CODE_EXTENSIONS), for mounts and FPM's limit_extensions.
+	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
+	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
+
 	const CODE_EXTENSIONS = [ 'php', 'inc', 'phtml', 'module', 'install', 'theme', 'engine', 'php5', 'php7' ];
 
 	// Longest config line read whole; a longer one counts as unreadable, so memory stays bounded whatever the file.
@@ -161,10 +164,16 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
+	/** @var string The FPM pool the next line of an FPM file is in: FPM keeps the last [pool] header across the files it includes. */
+	protected $fpm_pool = '';
+
+	/** @var string[] php-fpm.d files not read yet: FPM reads them where php-fpm.conf includes them. */
+	protected $pool_files = [];
+
 	/** @var string[] listen_key() of each address config/nginx/ passes PHP requests to: fastcgi_pass and upstream servers. */
 	protected $fastcgi = [];
 
-	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => listen, value, admin) and 'section' ([PATH=]/[HOST=] On). */
+	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => listen, value, admin) and 'section' ([PATH=]/[HOST=] On); null when it is `${VAR}`. */
 	protected $short_open_tag = [
 		'pools'   => [],
 		'section' => false,
@@ -1035,7 +1044,7 @@ class Site_PHP_Compat {
 		foreach ( $dirs as $dir => $suffix ) {
 			$mounted = preg_grep( '#^' . preg_quote( $dir, '#' ) . '/[^/]+$#', array_keys( $mounts ) );
 			$names   = array_unique( array_merge( self::entries( self::config_host_path( $mounts, $dir ) ), array_map( 'basename', $mounted ) ) );
-			// PHP's conf.d scan and FPM's include glob both load in byte order, and the last short_open_tag wins.
+			// PHP's conf.d scan and FPM's include glob both load in byte order.
 			sort( $names, SORT_STRING );
 			foreach ( $names as $name ) {
 				if ( substr( $name, -strlen( $suffix ) ) === $suffix ) {
@@ -1071,37 +1080,66 @@ class Site_PHP_Compat {
 	 * @param string[] $files php_config_files().
 	 */
 	protected function read_php_settings( array $files ) {
-		$this->require = [];
-		// FPM keeps the last [pool] header across the files it includes.
-		$pool = '';
+		$this->require    = [];
+		$this->fpm_pool   = '';
+		$this->pool_files = array_filter(
+			$files,
+			function ( $path ) {
+				return 0 === strpos( $path, '/usr/local/etc/php-fpm.d/' );
+			},
+			ARRAY_FILTER_USE_KEY
+		);
+		foreach ( array_diff_key( $files, $this->pool_files ) as $path => $file ) {
+			$this->read_config_file( $path, $file );
+		}
+		// Those no stock include line read (none, or a changed include, which is reported) come last.
+		$this->read_pool_files();
+	}
+
+	/**
+	 * Read the php-fpm.d files where php-fpm.conf's stock include line names them.
+	 */
+	protected function read_pool_files() {
+		$files            = $this->pool_files;
+		$this->pool_files = [];
 		foreach ( $files as $path => $file ) {
-			// A link made inside the container (to a container path) doesn't lead to the same file here.
-			if ( is_link( $file ) && ! file_exists( $file ) ) {
-				$this->settings[] = 'a linked PHP config file this check can\'t follow';
-				continue;
-			}
-			$fpm = '.conf' === substr( $path, -5 );
-			// PHP applies the rest of an ini file after a [PATH=] or [HOST=] header only there, even past another header.
-			$special = false;
-			$read    = self::each_line(
-				$file,
-				function ( $line ) use ( $fpm, &$pool, &$special ) {
-					if ( null === $line ) {
-						$this->settings[] = 'a line too long to read in the PHP config';
-						return;
-					}
-					foreach ( explode( "\r", $line ) as $part ) {
-						if ( preg_match( '/^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\]]*\][ \t]*)*\[([^\]]*)\]/', $part, $header ) ) {
-							$pool    = $fpm ? $header[1] : $pool;
-							$special = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $header[1] );
-						}
-						$this->read_setting_line( $part, $fpm ? $pool : null, $special );
-					}
+			$this->read_config_file( $path, $file );
+		}
+	}
+
+	/**
+	 * @param string $path Container path of an ini or FPM file.
+	 * @param string $file Its host path.
+	 */
+	protected function read_config_file( $path, $file ) {
+		// A link made inside the container (to a container path) doesn't lead to the same file here.
+		if ( is_link( $file ) && ! file_exists( $file ) ) {
+			$this->settings[] = 'a linked PHP config file this check can\'t follow';
+			return;
+		}
+		$fpm = '.conf' === substr( $path, -5 );
+		// PHP applies the rest of an ini file after a [PATH=] or [HOST=] header only there, even past another header.
+		$special = false;
+		$read    = self::each_line(
+			$file,
+			function ( $line ) use ( $fpm, &$special ) {
+				if ( null === $line ) {
+					$this->settings[] = 'a line too long to read in the PHP config';
+					return;
 				}
-			);
-			if ( ! $read ) {
-				$this->settings[] = 'a PHP config file this check can\'t read';
+				foreach ( explode( "\r", $line ) as $part ) {
+					if ( preg_match( '/^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\]]*\][ \t]*)*\[([^\]]*)\]/', $part, $header ) ) {
+						// PHP joins a header's quoted parts and drops the blanks before a quote: ["www"] is [www].
+						$name           = str_replace( [ '"', "'" ], '', preg_replace( '/[ \t]+(?=["\'])/', '', $header[1] ) );
+						$this->fpm_pool = $fpm ? $name : $this->fpm_pool;
+						$special        = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $name );
+					}
+					$this->read_setting_line( $part, $fpm ? $this->fpm_pool : null, $special );
+				}
 			}
+		);
+		if ( ! $read ) {
+			$this->settings[] = 'a PHP config file this check can\'t read';
 		}
 	}
 
@@ -1112,15 +1150,21 @@ class Site_PHP_Compat {
 	 */
 	protected function read_setting_line( $line, $pool, $special ) {
 		foreach ( self::php_settings( $line, null === $pool ? 'ini' : 'fpm' ) as list( $key, $value, $quoted, $admin ) ) {
+			// PHP expands `${VAR}` from an environment this check doesn't read.
+			$on   = false === strpos( $value, '${' ) ? self::ini_on( $value ) : null;
+			$slot = $admin ? 'admin' : 'value';
 			if ( 'listen' === $key ) {
 				$this->short_open_tag['pools'][ $pool ]['listen'] = $value;
+			} elseif ( 'include' === $key && null !== $pool && in_array( $value, self::FPM_INCLUDES, true ) ) {
+				$this->read_pool_files();
 			} elseif ( 'short_open_tag' !== $key ) {
 				$this->php_setting( $key, $value, $quoted );
-			} elseif ( null !== $pool ) {
-				$this->short_open_tag['pools'][ $pool ][ $admin ? 'admin' : 'value' ] = self::ini_on( $value );
-			} elseif ( ! $special ) {
-				$this->short_open_tag['ini'] = self::ini_on( $value );
-			} elseif ( self::ini_on( $value ) ) {
+			} elseif ( null !== $pool && ! array_key_exists( $slot, $this->short_open_tag['pools'][ $pool ] ?? [] ) ) {
+				// FPM keeps a pool's first value of a key, and its first admin value.
+				$this->short_open_tag['pools'][ $pool ][ $slot ] = $on;
+			} elseif ( null === $pool && ! $special ) {
+				$this->short_open_tag['ini'] = $on;
+			} elseif ( null === $pool && false !== $on ) {
 				// Off in a section keeps the site-wide value, which checks a superset there.
 				$this->short_open_tag['section'] = true;
 			}
@@ -1152,7 +1196,7 @@ class Site_PHP_Compat {
 	 */
 	protected function short_open_tag() {
 		$tags  = $this->short_open_tag;
-		$base  = $tags['cmd'] ?? $tags['ini'] ?? false;
+		$base  = $tags['cmd'] ?? ( array_key_exists( 'ini', $tags ) ? $tags['ini'] : false );
 		$pools = array_filter(
 			$tags['pools'],
 			function ( $name ) {
@@ -1172,12 +1216,16 @@ class Site_PHP_Compat {
 		}
 		$each = [];
 		foreach ( $site as $pool ) {
-			$each[] = isset( $pool['admin'] ) ? [ $pool['admin'], true ] : [ $pool['value'] ?? $base, false ];
+			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
+			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
 		}
-		$each = array_unique( $each ?: [ [ $base, false ] ], SORT_REGULAR );
+		$each = $each ?: [ [ $base, false ] ];
+		// Checked before array_unique(), which takes null for false.
+		$unknown = in_array( null, array_column( $each, 0 ), true );
+		$each    = array_unique( $each, SORT_REGULAR );
 
-		// The site's pools differing, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
-		return 1 === count( $each ) && ! $tags['section'] ? reset( $each ) : [ true, true ];
+		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
 	}
 
 	/**
@@ -1203,8 +1251,7 @@ class Site_PHP_Compat {
 				// A bare include through it reaches the php image's own files or what the scan reads anyway.
 				return;
 			case 'include':
-				// php-fpm.conf of EE's images: relative before PHP 8.6, absolute from 8.6.
-				$changed = ! in_array( $value, [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ], true );
+				$changed = ! in_array( $value, self::FPM_INCLUDES, true );
 				break;
 			case 'security.limit_extensions':
 				// Empty lets PHP-FPM run any extension.
