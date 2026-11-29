@@ -193,7 +193,7 @@ class Site_PHP_Compat {
 
 	/**
 	 * @var array short_open_tag by where PHP takes it from: ini (PHP CLI's ini files), fpm (FPM's), cmd (-d), 'pools' (name => listen,
-	 *            value, admin) and 'section' ([PATH=]/[HOST=] On); null when it is `${VAR}`.
+	 *            value, admin) and 'section' ([PATH=]/[HOST=] On); null when short_tag_on() can't tell.
 	 */
 	protected $short_open_tag = [
 		'pools'   => [],
@@ -1023,7 +1023,7 @@ class Site_PHP_Compat {
 		$args    = array_merge( (array) $config['Entrypoint'], (array) $config['Cmd'] );
 		// `-d short_open_tag` alone means on.
 		if ( preg_match_all( '/(?:^|\s)(?:-d|--define)(?:=|\s*)short_open_tag(=\S*)?(?=\s|$)/', implode( ' ', array_map( 'strval', $args ) ), $tags ) ) {
-			$this->short_open_tag['cmd'] = self::ini_on( '' === end( $tags[1] ) ? '1' : substr( end( $tags[1] ), 1 ) );
+			$this->short_open_tag['cmd'] = $this->short_tag_on( '' === end( $tags[1] ) ? '1' : substr( end( $tags[1] ), 1 ), false );
 		}
 		// Also inside one argument, as in `bash -lc "php-fpm -d …"`.
 		if ( preg_grep( '/(?:^|\s)(?:-[dcy]|--define|--php-ini|--fpm-config)/', array_map( 'strval', $args ) ) ) {
@@ -1246,8 +1246,7 @@ class Site_PHP_Compat {
 	 */
 	protected function read_settings( array $settings, $pool, $special, array $chains ) {
 		foreach ( $settings as list( $key, $value, $quoted, $admin ) ) {
-			// PHP expands `${VAR}` from an environment this check doesn't read.
-			$on   = false === strpos( $value, '${' ) ? self::ini_on( $value ) : null;
+			$on   = 'short_open_tag' === $key ? $this->short_tag_on( $value, $quoted ) : null;
 			$slot = $admin ? 'admin' : 'value';
 			if ( 'listen' === $key ) {
 				$this->short_open_tag['pools'][ $pool ]['listen'] = $value;
@@ -1287,7 +1286,7 @@ class Site_PHP_Compat {
 		foreach ( (array) $settings as list( $key, $value, $quoted ) ) {
 			if ( 'short_open_tag' !== $key ) {
 				$this->php_setting( $key, $value, $quoted );
-			} elseif ( false !== strpos( $value, '$' ) || self::ini_on( $value ) ) {
+			} elseif ( false !== strpos( $value, '$' ) || false !== $this->short_tag_on( $value, $quoted ) ) {
 				// Only On counts: it holds just for the requests nginx sends it with, and on checks a superset.
 				$this->short_open_tag['section'] = true;
 			}
@@ -1304,11 +1303,21 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string $value A boolean setting's value as php_settings() or -d gives it.
+	 * @param string $value  A short_open_tag value as php_settings() or -d gives it.
+	 * @param bool   $quoted Whether it is one quoted string, which PHP takes as text.
 	 *
-	 * @return bool Whether PHP reads it as on (zend_ini_parse_bool()).
+	 * @return bool|null Whether PHP reads it as on (zend_ini_parse_bool()); null when PHP works it out first: a `${VAR}` from
+	 *                   an environment this check doesn't read, or an expression or constant (`0 | 1`, `E_ALL`), also listed.
 	 */
-	protected static function ini_on( $value ) {
+	protected function short_tag_on( $value, $quoted ) {
+		if ( false !== strpos( $value, '${' ) ) {
+			return null;
+		}
+		if ( ! $quoted && ! preg_match( '/^(?:on|yes|true|off|no|false|none|null|-?\d+(?:\.\d+)?)?$/i', $value ) ) {
+			$this->settings[] = 'short_open_tag = ' . self::clean( $value );
+			return null;
+		}
+
 		return in_array( strtolower( $value ), [ 'on', 'yes', 'true' ], true ) || 0 !== (int) $value;
 	}
 
@@ -1324,7 +1333,8 @@ class Site_PHP_Compat {
 			return [ true, true ];
 		}
 		// FPM's ini files with no value: PHP's own default, on.
-		$base  = $tags['cmd'] ?? ( array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true );
+		$fpm   = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
+		$base  = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
 		$pools = array_filter(
 			$tags['pools'],
 			function ( $name ) {
@@ -2349,7 +2359,7 @@ class Site_PHP_Compat {
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
 	 *
-	 * @return array[]|null [ key, value (unquoted), whether it was quoted, whether it is a php_admin_* ] each; null when PCRE fails.
+	 * @return array[]|null [ key, value (unquoted), whether it is one quoted string, whether it is a php_admin_* ] each; null when PCRE fails.
 	 */
 	public static function php_settings( $text, $kind ) {
 		// PHP's ini scanner ends a line at \r\n, \n or a bare \r; a UTF-8 BOM before the first key is skipped.
@@ -2368,9 +2378,9 @@ class Site_PHP_Compat {
 			$quoted = false;
 			if ( preg_match( '/^(["\'])(.*?)\1(.*)$/', $value, $q ) ) {
 				$rest = trim( $q[3] );
-				// PHP joins adjacent parts ("/a".php): anything but a comment after the quote keeps the raw text, never matched.
-				$value  = '' === $rest || ';' === $rest[0] ? $q[2] : $value;
-				$quoted = true;
+				// PHP joins adjacent parts ("/a".php) and evaluates `"0" | 1`: anything but a comment after the quote keeps the raw text, never matched.
+				$quoted = '' === $rest || ';' === $rest[0];
+				$value  = $quoted ? $q[2] : $value;
 			} else {
 				$value = trim( preg_replace( '/[ \t]*;.*$/', '', $value ) );
 			}
