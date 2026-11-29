@@ -2757,9 +2757,10 @@ class Site_PHP_Compat {
 				}
 				$component['errors'] -= count( $errors );
 				$doc['errors']       -= count( $errors );
-				// The main content root's copy by its path; elsewhere the report names no directory, so named as the table does.
+				// A plugin of the main content root by its path (the scanner walks it as <live root>/wp-content/plugins); elsewhere
+				// the report names no directory, so named as the table does.
 				$main = 'plugin' === $component['type'] && null === $component['branch'] && null !== $this->wordpress;
-				$name = $main ? $this->wordpress['dir'] . "/wp-content/plugins/nginx-helper/$file" : self::place( $component ) . ": $file";
+				$name = $main ? $this->wordpress['dir'] . "/wp-content/plugins/{$component['slug']}/$file" : self::place( $component ) . ": $file";
 
 				$this->predis_ignored[ self::clean( $name ) ] = count( $errors );
 			}
