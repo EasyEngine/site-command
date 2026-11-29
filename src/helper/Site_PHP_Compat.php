@@ -161,6 +161,9 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
+	/** @var bool[] short_open_tag by where PHP takes it from: ini, cmd (-d) and pool, each overriding the one before. */
+	protected $short_open_tag = [];
+
 	/** @var array[] This check's own not_checked entries: [ file or label, why ]. */
 	protected $ee_entries = [];
 
@@ -745,14 +748,15 @@ class Site_PHP_Compat {
 	 * @return string[]|string php_config_files(), or a tool_error detail.
 	 */
 	protected function php_container( $site_data, $code ) {
-		$this->binds       = [];
-		$this->extra_roots = [];
-		$this->ee_entries  = [];
-		$this->settings    = [];
-		$this->php_image   = null;
-		$label             = 'label=io.easyengine.site=' . $this->site;
-		$service           = 'label=com.docker.compose.service=php';
-		$ps                = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $label, '--filter', $service ], 60 );
+		$this->binds          = [];
+		$this->extra_roots    = [];
+		$this->ee_entries     = [];
+		$this->settings       = [];
+		$this->php_image      = null;
+		$this->short_open_tag = [];
+		$label                = 'label=io.easyengine.site=' . $this->site;
+		$service              = 'label=com.docker.compose.service=php';
+		$ps                   = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $label, '--filter', $service ], 60 );
 		if ( 0 !== $ps['code'] ) {
 			return 'could not list the site\'s php container: ' . self::first_line( $ps['stderr'] );
 		}
@@ -947,6 +951,10 @@ class Site_PHP_Compat {
 			'Env'        => [],
 		];
 		$args    = array_merge( (array) $config['Entrypoint'], (array) $config['Cmd'] );
+		// `-d short_open_tag` alone means on.
+		if ( preg_match_all( '/(?:^|\s)(?:-d|--define)(?:=|\s*)short_open_tag(=\S*)?(?=\s|$)/', implode( ' ', array_map( 'strval', $args ) ), $tags ) ) {
+			$this->short_open_tag['cmd'] = self::ini_on( '' === end( $tags[1] ) ? '1' : substr( end( $tags[1] ), 1 ) );
+		}
 		// Also inside one argument, as in `bash -lc "php-fpm -d …"`.
 		if ( preg_grep( '/(?:^|\s)(?:-[dcy]|--define|--php-ini|--fpm-config)/', array_map( 'strval', $args ) ) ) {
 			$this->settings[] = 'PHP settings on the php container\'s command line';
@@ -1046,7 +1054,11 @@ class Site_PHP_Compat {
 						return;
 					}
 					foreach ( self::php_settings( $line, $fpm ? 'fpm' : 'ini' ) as list( $key, $value, $quoted ) ) {
-						$this->php_setting( $key, $value, $quoted );
+						if ( 'short_open_tag' === $key ) {
+							$this->short_open_tag[ $fpm ? 'pool' : 'ini' ] = self::ini_on( $value );
+						} else {
+							$this->php_setting( $key, $value, $quoted );
+						}
 					}
 				}
 			);
@@ -1054,6 +1066,24 @@ class Site_PHP_Compat {
 				$this->settings[] = 'a PHP config file this check can\'t read';
 			}
 		}
+	}
+
+	/**
+	 * @param string $value A boolean setting's value as php_settings() or -d gives it.
+	 *
+	 * @return bool Whether PHP reads it as on (zend_ini_parse_bool()).
+	 */
+	protected static function ini_on( $value ) {
+		return in_array( strtolower( $value ), [ 'on', 'yes', 'true' ], true ) || 0 !== (int) $value;
+	}
+
+	/**
+	 * @return bool short_open_tag as PHP-FPM ends up with it; EE's images have it off.
+	 */
+	protected function short_open_tag() {
+		$tags = $this->short_open_tag;
+
+		return $tags['pool'] ?? $tags['cmd'] ?? $tags['ini'] ?? false;
 	}
 
 	/**
@@ -1754,6 +1784,7 @@ class Site_PHP_Compat {
 			'-e', 'COMPAT_REQUIRE=' . implode( "\n", $this->require ),
 			'-e', 'COMPAT_EXTRA_ROOTS=' . implode( "\n", $this->extra_roots ),
 			'-e', 'COMPAT_WP_SUPPORTED=' . implode( ',', self::supported_branches( $this->target ) ),
+			'-e', 'COMPAT_SHORT_OPEN_TAG=' . ( $this->short_open_tag() ? '1' : '0' ),
 			'--mount', "type=bind,src=$code,dst=/var/www,readonly"
 		);
 		if ( 'estimate' === $mode && null !== $this->estimate_label ) {
@@ -1812,9 +1843,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Every assignment of the settings that load or change code (auto_prepend_file, auto_append_file, opcache.preload,
-	 * include_path, user_ini.filename, zend.multibyte, zend.script_encoding) and FPM's include= and
-	 * security.limit_extensions, in file order.
+	 * Every assignment of the settings that load or change code, short_open_tag, and FPM's include= and security.limit_extensions, in file order.
 	 *
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
@@ -1824,7 +1853,7 @@ class Site_PHP_Compat {
 	public static function php_settings( $text, $kind ) {
 		// PHP's ini scanner ends a line at \r\n, \n or a bare \r; a UTF-8 BOM before the first key is skipped.
 		$text    = str_replace( [ "\r\n", "\r" ], "\n", preg_replace( '/^\xEF\xBB\xBF/', '', $text ) );
-		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding)';
+		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding|short_open_tag)';
 		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`).
 		$section = '(?:\[[^\]\n]*\][ \t]*)*';
 		$pool    = '(?:php(?:_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|security\.limit_extensions))';
