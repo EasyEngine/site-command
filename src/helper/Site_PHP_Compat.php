@@ -45,7 +45,7 @@ class Site_PHP_Compat {
 	const SCAN_STATUSES = [ 'ok', 'no_code_found', 'tool_error' ];
 	const SUMMARY_INTS  = [ 'errors', 'warnings', 'files_checked', 'files_not_checked', 'php_bytes', 'components_checked', 'components_with_errors', 'duration_s' ];
 	const ESTIMATE_INTS = [ 'php_files', 'php_bytes', 'components', 'estimated_seconds', 'estimated_seconds_low', 'estimated_seconds_high' ];
-	// --format=json prints only these keys, in this order (EasyDash validates them).
+	// --format=json prints only these keys, in this order (EasyEngine Dashboard validates them).
 	const SUMMARY_KEYS  = [
 		'v',
 		'status',
