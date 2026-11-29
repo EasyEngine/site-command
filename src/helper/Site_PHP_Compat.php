@@ -1949,6 +1949,9 @@ class Site_PHP_Compat {
 		$written = self::with_request_lock(
 			$marker,
 			function () use ( $marker, $token ) {
+				// Else the token left would get this run's fresh mtime and stop the next check.
+				self::drop_stale_request( $marker );
+
 				return @file_put_contents( $marker, "$token\n", FILE_APPEND ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- tool_error.
 			}
 		);
@@ -2036,8 +2039,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * With the site lock, watch its cancel request. A request younger than twice CANCEL_WAIT may come from a --cancel that is
-	 * still waiting, even one sent just before this run took the lock, so only an older one is dropped as stale.
+	 * With the site lock, watch its cancel request.
 	 */
 	protected function watch_cancel() {
 		$parent              = $this->temp_parent();
@@ -2049,13 +2051,23 @@ class Site_PHP_Compat {
 		self::with_request_lock(
 			$marker,
 			function () use ( $marker ) {
-				clearstatcache( true, $marker );
-				$written = @filemtime( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
-				if ( false !== $written && time() - $written > 2 * self::CANCEL_WAIT ) {
-					@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-				}
+				self::drop_stale_request( $marker );
 			}
 		);
+	}
+
+	/**
+	 * A request younger than twice CANCEL_WAIT may come from a --cancel that is still waiting, even one sent just before a
+	 * check took the lock, so only an older one is dropped as stale. Called with the request lock held.
+	 *
+	 * @param string $marker cancel_path().
+	 */
+	protected static function drop_stale_request( $marker ) {
+		clearstatcache( true, $marker );
+		$written = @filemtime( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+		if ( false !== $written && time() - $written > 2 * self::CANCEL_WAIT ) {
+			@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		}
 	}
 
 	/**
