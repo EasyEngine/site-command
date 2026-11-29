@@ -161,8 +161,11 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
-	/** @var bool[] short_open_tag by where PHP takes it from: ini, cmd (-d) and pool, each overriding the one before. */
-	protected $short_open_tag = [];
+	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => value, admin) and 'section' ([PATH=]/[HOST=] On). */
+	protected $short_open_tag = [
+		'pools'   => [],
+		'section' => false,
+	];
 
 	/** @var array[] This check's own not_checked entries: [ file or label, why ]. */
 	protected $ee_entries = [];
@@ -762,7 +765,10 @@ class Site_PHP_Compat {
 		$this->ee_entries     = [];
 		$this->settings       = [];
 		$this->php_image      = null;
-		$this->short_open_tag = [];
+		$this->short_open_tag = [
+			'pools'   => [],
+			'section' => false,
+		];
 		$label                = 'label=io.easyengine.site=' . $this->site;
 		$service              = 'label=com.docker.compose.service=php';
 		$ps                   = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $label, '--filter', $service ], 60 );
@@ -1063,31 +1069,59 @@ class Site_PHP_Compat {
 	 */
 	protected function read_php_settings( array $files ) {
 		$this->require = [];
+		// FPM keeps the last [pool] header across the files it includes.
+		$pool = '';
 		foreach ( $files as $path => $file ) {
 			// A link made inside the container (to a container path) doesn't lead to the same file here.
 			if ( is_link( $file ) && ! file_exists( $file ) ) {
 				$this->settings[] = 'a linked PHP config file this check can\'t follow';
 				continue;
 			}
-			$fpm  = '.conf' === substr( $path, -5 );
-			$read = self::each_line(
+			$fpm = '.conf' === substr( $path, -5 );
+			// PHP applies the rest of an ini file after a [PATH=] or [HOST=] header only there, even past another header.
+			$special = false;
+			$read    = self::each_line(
 				$file,
-				function ( $line ) use ( $fpm ) {
+				function ( $line ) use ( $fpm, &$pool, &$special ) {
 					if ( null === $line ) {
 						$this->settings[] = 'a line too long to read in the PHP config';
 						return;
 					}
-					foreach ( self::php_settings( $line, $fpm ? 'fpm' : 'ini' ) as list( $key, $value, $quoted ) ) {
-						if ( 'short_open_tag' === $key ) {
-							$this->short_open_tag[ $fpm ? 'pool' : 'ini' ] = self::ini_on( $value );
-						} else {
-							$this->php_setting( $key, $value, $quoted );
+					foreach ( explode( "\r", $line ) as $part ) {
+						if ( preg_match( '/^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\]]*\][ \t]*)*\[([^\]]*)\]/', $part, $header ) ) {
+							$pool    = $fpm ? $header[1] : $pool;
+							$special = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $header[1] );
 						}
+						// Every pool counts, even one that doesn't set short_open_tag.
+						if ( $fpm && ! isset( $this->short_open_tag['pools'][ $pool ] ) ) {
+							$this->short_open_tag['pools'][ $pool ] = [];
+						}
+						$this->read_setting_line( $part, $fpm ? $pool : null, $special );
 					}
 				}
 			);
 			if ( ! $read ) {
 				$this->settings[] = 'a PHP config file this check can\'t read';
+			}
+		}
+	}
+
+	/**
+	 * @param string      $line    One line of an ini or FPM file.
+	 * @param string|null $pool    The FPM pool it is in, or null in an ini file.
+	 * @param bool        $special Whether it is in an ini [PATH=] or [HOST=] section.
+	 */
+	protected function read_setting_line( $line, $pool, $special ) {
+		foreach ( self::php_settings( $line, null === $pool ? 'ini' : 'fpm' ) as list( $key, $value, $quoted, $admin ) ) {
+			if ( 'short_open_tag' !== $key ) {
+				$this->php_setting( $key, $value, $quoted );
+			} elseif ( null !== $pool ) {
+				$this->short_open_tag['pools'][ $pool ][ $admin ? 'admin' : 'value' ] = self::ini_on( $value );
+			} elseif ( ! $special ) {
+				$this->short_open_tag['ini'] = self::ini_on( $value );
+			} elseif ( self::ini_on( $value ) ) {
+				// Off in a section keeps the site-wide value, which checks a superset there.
+				$this->short_open_tag['section'] = true;
 			}
 		}
 	}
@@ -1102,12 +1136,24 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @return bool short_open_tag as PHP-FPM ends up with it; EE's images have it off.
+	 * FPM applies a pool's php_admin_* after its php_value/php_flag, and only an admin value keeps a .user.ini from changing it.
+	 *
+	 * @return bool[] [ short_open_tag as PHP-FPM ends up with it (EE's images have it off), whether it is an admin value ]
 	 */
 	protected function short_open_tag() {
 		$tags = $this->short_open_tag;
+		$base = $tags['cmd'] ?? $tags['ini'] ?? false;
+		$each = [];
+		foreach ( $tags['pools'] as $name => $pool ) {
+			if ( in_array( strtolower( $name ), [ '', 'global' ], true ) ) {
+				continue;
+			}
+			$each[] = isset( $pool['admin'] ) ? [ $pool['admin'], true ] : [ $pool['value'] ?? $base, false ];
+		}
+		$each = array_unique( $each ?: [ [ $base, false ] ], SORT_REGULAR );
 
-		return $tags['pool'] ?? $tags['cmd'] ?? $tags['ini'] ?? false;
+		// Pools that differ, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		return 1 === count( $each ) && ! $tags['section'] ? reset( $each ) : [ true, true ];
 	}
 
 	/**
@@ -1811,6 +1857,7 @@ class Site_PHP_Compat {
 	 * @return string[]
 	 */
 	public function docker_run_args( $mode, $image, $site_data, $code, $out = null, $timeout = null ) {
+		list( $short_open_tag, $locked ) = $this->short_open_tag();
 		// No --sig-proxy: the client would pass a terminal's SIGHUP on to the scanner.
 		$args = [ 'docker', 'run', '--rm', '--init', '--sig-proxy=false' ];
 		if ( 'scan' === $mode ) {
@@ -1831,7 +1878,8 @@ class Site_PHP_Compat {
 			'-e', 'COMPAT_REQUIRE=' . implode( "\n", $this->require ),
 			'-e', 'COMPAT_EXTRA_ROOTS=' . implode( "\n", $this->extra_roots ),
 			'-e', 'COMPAT_WP_SUPPORTED=' . implode( ',', self::supported_branches( $this->target ) ),
-			'-e', 'COMPAT_SHORT_OPEN_TAG=' . ( $this->short_open_tag() ? '1' : '0' ),
+			'-e', 'COMPAT_SHORT_OPEN_TAG=' . (int) $short_open_tag,
+			'-e', 'COMPAT_SHORT_OPEN_TAG_LOCKED=' . (int) $locked,
 			'--mount', "type=bind,src=$code,dst=/var/www,readonly"
 		);
 		if ( 'estimate' === $mode && null !== $this->estimate_label ) {
@@ -1895,7 +1943,7 @@ class Site_PHP_Compat {
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
 	 *
-	 * @return array[] [ key, value (unquoted), whether it was quoted ] each.
+	 * @return array[] [ key, value (unquoted), whether it was quoted, whether it is a php_admin_* ] each.
 	 */
 	public static function php_settings( $text, $kind ) {
 		// PHP's ini scanner ends a line at \r\n, \n or a bare \r; a UTF-8 BOM before the first key is skipped.
@@ -1903,12 +1951,12 @@ class Site_PHP_Compat {
 		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding|short_open_tag)';
 		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`).
 		$section = '(?:\[[^\]\n]*\][ \t]*)*';
-		$pool    = '(?:php(?:_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|security\.limit_extensions))';
-		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
+		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|security\.limit_extensions))';
+		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : '()' . $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
 		$out     = [];
 		preg_match_all( $pattern, $text, $all, PREG_SET_ORDER );
 		foreach ( $all as $m ) {
-			$value  = trim( $m[3] );
+			$value  = trim( $m[4] );
 			$quoted = false;
 			if ( preg_match( '/^(["\'])(.*?)\1(.*)$/', $value, $q ) ) {
 				$rest = trim( $q[3] );
@@ -1918,7 +1966,7 @@ class Site_PHP_Compat {
 			} else {
 				$value = trim( preg_replace( '/[ \t]*;.*$/', '', $value ) );
 			}
-			$out[] = [ strtolower( '' !== $m[1] ? $m[1] : $m[2] ), $value, $quoted ];
+			$out[] = [ strtolower( '' !== $m[2] ? $m[2] : $m[3] ), $value, $quoted, '' !== $m[1] ];
 		}
 
 		return $out;
