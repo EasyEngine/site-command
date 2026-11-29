@@ -1154,9 +1154,9 @@ class Site_PHP_Compat {
 					foreach ( self::nginx_paths( $line ) as list( $directive, $value ) ) {
 						$path   = null === $value ? null : self::container_path( $value );
 						$in_www = null !== $path && null !== self::www_rel( $path );
-						// The scanner refuses a `.` or `..` segment or a control character in COMPAT_SERVED.
-						$plain = $in_www && ! preg_match( '#/\.\.?(?:/|$)|[' . self::CONTROL_CHARS . ']#', $path );
-						if ( null === $value || false !== strpos( $value, '$' ) || ( $in_www && ( 'alias' === $directive || ! $plain ) ) ) {
+						// A `.` or `..` segment can lead into /var/www from any path, and the scanner refuses a control character.
+						$odd = null === $path || false !== strpos( $path, '$' ) || preg_match( '#(?:^|/)\.\.?(?:/|$)#', $path );
+						if ( $odd || ( $in_www && ( 'alias' === $directive || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
 							$sure = false;
 						} elseif ( $in_www ) {
 							$roots[ $path ] = true;
