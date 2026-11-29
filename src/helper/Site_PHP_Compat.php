@@ -1413,12 +1413,12 @@ class Site_PHP_Compat {
 			return $this->doc( 'tool_error', 'could not write the cancel request' );
 		}
 		$this->own_request                 = [ $marker, $site_dir ];
-		list( $stopped, $waited, $locked ) = $this->stop_site_check( $site_dir, true );
+		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, true );
 		if ( ! $locked ) {
 			// The request stays: the check still reports cancelled when it gets to it.
 			return $this->doc( 'tool_error', is_string( $stopped ) ? $stopped : 'the running check did not stop within ' . $this->cancel_wait() . ' s' );
 		}
-		// A check that stopped for the request removed it; one still there was taken by no check.
+		// A check that stopped for the request removed it, even before this run tried the lock; one still there was taken by none.
 		clearstatcache( true, $marker );
 		$taken = ! file_exists( $marker );
 		@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
@@ -1430,7 +1430,7 @@ class Site_PHP_Compat {
 			$this->remove_site_temp( $parent );
 		}
 
-		return $this->doc( $stopped || ( $waited && $taken ) ? 'cancelled' : 'not_running' );
+		return $this->doc( $stopped || $taken ? 'cancelled' : 'not_running' );
 	}
 
 	/**
@@ -1439,13 +1439,12 @@ class Site_PHP_Compat {
 	 * @param string $site_dir Site directory.
 	 * @param bool   $stop     Whether to look for containers at all.
 	 *
-	 * @return array [ stop_containers() result, whether another run held the lock, whether this run holds it now ]
+	 * @return array [ stop_containers() result, whether this run holds the lock now ]
 	 */
 	protected function stop_site_check( $site_dir, $stop ) {
 		$stopped = $stop ? $this->stop_containers() : false;
-		$waited  = ! $this->lock_site( $site_dir );
 
-		return [ $stopped, $waited, ! $waited || $this->wait_for_site_lock( $site_dir, $this->cancel_wait() ) ];
+		return [ $stopped, $this->lock_site( $site_dir ) || $this->wait_for_site_lock( $site_dir, $this->cancel_wait() ) ];
 	}
 
 	/**
@@ -3493,7 +3492,7 @@ class Site_PHP_Compat {
 			@touch( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- the container is removed anyway.
 			$this->own_request = [ $marker, $site_dir ];
 		}
-		list( $stopped, , $locked ) = $this->stop_site_check( $site_dir, $checked );
+		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, $checked );
 		// The scanner reads the code read-only, so a delete under it harms nothing.
 		if ( is_string( $stopped ) ) {
 			EE::warning( "Could not stop the php-compat check of {$this->site} ($stopped); the delete goes on." );
