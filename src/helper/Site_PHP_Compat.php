@@ -2800,7 +2800,7 @@ class Site_PHP_Compat {
 			return null;
 		}
 		if ( null === $this->wordpress['branch'] ) {
-			$why = "can't read the version of WordPress in " . self::clean( $this->wordpress['dir'] ) . '/wp-includes/version.php';
+			$why = "can't read the version of WordPress in " . $this->host_name( $this->wordpress['dir'] . '/wp-includes/version.php' );
 			return [
 				'supports'     => null,
 				'minimum'      => null,
@@ -2857,7 +2857,7 @@ class Site_PHP_Compat {
 		}
 		$this->phars = [];
 		foreach ( $report['phars'] as $phar ) {
-			$this->phars[] = self::cut( self::clean( $phar ) );
+			$this->phars[] = self::cut( $this->host_name( $phar ) );
 		}
 		$this->phar_named_by = $report['phar_named_by'];
 		$this->old_releases  = $report['excluded_old_releases'];
@@ -2915,12 +2915,12 @@ class Site_PHP_Compat {
 				}
 				$component['errors'] -= count( $errors );
 				$doc['errors']       -= count( $errors );
-				// A plugin of the main content root by its path (the scanner walks it as <live root>/wp-content/plugins); elsewhere
-				// the report names no directory, so named as the table does.
+				// The scanner walks the main content root's plugins as <live root>/wp-content/plugins; other components have no path.
 				$main = 'plugin' === $component['type'] && null === $component['branch'] && null !== $this->wordpress;
-				$name = $main ? $this->wordpress['dir'] . "/wp-content/plugins/{$component['slug']}/$file" : self::place( $component ) . ": $file";
+				$path = $main ? $this->wordpress['dir'] . "/wp-content/plugins/{$component['slug']}/$file" : null;
+				$name = null !== $path ? $this->host_name( $path ) : self::clean( self::place( $component ) . ": $file" );
 
-				$this->predis_ignored[ self::clean( $name ) ] = count( $errors );
+				$this->predis_ignored[ $name ] = count( $errors );
 			}
 			if ( 0 === $component['errors'] ) {
 				--$doc['components_with_errors'];
@@ -3342,7 +3342,7 @@ class Site_PHP_Compat {
 		if ( $this->other_installs ) {
 			$installs = array_map(
 				function ( $install ) {
-					return self::clean( $install['dir'] . ' (' . $install['version'] . ')' );
+					return $this->host_name( $install['dir'] ) . ' (' . self::clean( $install['version'] ) . ')';
 				},
 				$this->other_installs
 			);
@@ -3364,7 +3364,7 @@ class Site_PHP_Compat {
 			$lines[] = "$count not checked; no scanned code names a phar: " . implode( ', ', $this->phars ) . '.';
 		}
 		if ( null !== $this->phar_named_by ) {
-			$lines[] = 'Phar archives count as not checked: ' . self::clean( $this->phar_named_by ) . ' names a phar.';
+			$lines[] = 'Phar archives count as not checked: ' . $this->host_name( $this->phar_named_by ) . ' names a phar.';
 		}
 
 		return $lines;
