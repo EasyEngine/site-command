@@ -1622,7 +1622,7 @@ class Site_PHP_Compat {
 			$args,
 			'--network', 'none', '--log-driver', 'none', '--read-only', '--tmpfs', '/tmp:size=64m',
 			'--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '64',
-			'--memory', '1g', '--memory-swap', '1g', '--cpus', '1', '--cpu-shares', '256',
+			'--memory', '2g', '--memory-swap', '2g', '--cpus', '1', '--cpu-shares', '256',
 			'--ulimit', 'core=0',
 			'--user', '33:33',
 			// The scanner stops at the same report size EE accepts.
