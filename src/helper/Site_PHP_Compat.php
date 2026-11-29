@@ -615,7 +615,14 @@ class Site_PHP_Compat {
 		if ( null === $doc || ! $this->valid_estimate_doc( $doc ) ) {
 			return $this->doc( 'tool_error', self::exit_detail( $run, 'without a valid result' ) );
 		}
-		if ( 'ok' !== $doc['status'] ) {
+		if ( 'no_code_found' === $doc['status'] && $this->ee_entries ) {
+			// As the check answers: this check's own entries still count, so there is a check to run.
+			$doc             = array_fill_keys( self::ESTIMATE_INTS, 0 ) + $doc;
+			$doc['status']   = 'ok';
+			$doc['estimate'] = true;
+			$doc['target']   = $this->target;
+			$doc['inputs']   = [];
+		} elseif ( 'ok' !== $doc['status'] ) {
 			return $this->doc( $doc['status'], 'tool_error' === $doc['status'] ? $doc['detail'] : null );
 		}
 
