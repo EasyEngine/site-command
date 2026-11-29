@@ -1187,16 +1187,7 @@ class Site_PHP_Compat {
 	 * @return array[] [ directive, value ] for each root or alias on it; value null when it doesn't end on this line.
 	 */
 	protected static function nginx_paths( $line ) {
-		if ( null === $line ) {
-			return [ [ 'root', null ] ];
-		}
-		// nginx reads `#` literally inside a regex or a quoted value: only one at a token start begins a comment.
-		$code = preg_replace( '/(?<![^\s;{}])#.*$/', '', $line );
-		if ( null !== $code && $code !== $line ) {
-			$bare = preg_replace( '/"(?:[^"\\\\]++|\\\\.)*+"|\'(?:[^\'\\\\]++|\\\\.)*+\'/', '', $code );
-			// That `#` was inside an open quote.
-			$code = null === $bare || false !== strpbrk( $bare, '"\'' ) ? null : $code;
-		}
+		$code = null === $line ? null : self::nginx_code( $line );
 		// Possessive, so a long run of blanks can't exhaust PCRE's backtracking.
 		$pattern = '/(?:^|[;{}])\s*(root|alias)(?:\s++([^;{}]*?)\s*(;)|\s*$|\s+[^;{}]*$)/';
 		if ( null === $code || false === preg_match_all( $pattern, $code, $all, PREG_SET_ORDER ) ) {
@@ -1208,6 +1199,38 @@ class Site_PHP_Compat {
 		}
 
 		return $found;
+	}
+
+	/**
+	 * As nginx reads a line: `#`, `"` and `'` are special only where a token starts, and a backslash escapes the next character.
+	 *
+	 * @param string $line A line of an nginx file.
+	 *
+	 * @return string|null The line without its comment, or null when it ends inside a quote.
+	 */
+	protected static function nginx_code( $line ) {
+		$start = true;
+		$quote = '';
+		for ( $i = 0, $n = strlen( $line ); $i < $n; $i++ ) {
+			$char = $line[ $i ];
+			// `${` doesn't end a token.
+			$brace = '{' === $char && ( 0 === $i || '$' !== $line[ $i - 1 ] );
+			if ( '\\' === $char ) {
+				++$i;
+				$start = false;
+			} elseif ( '' !== $quote ) {
+				$quote = $char === $quote ? '' : $quote;
+			} elseif ( $start && '#' === $char ) {
+				return substr( $line, 0, $i );
+			} elseif ( false !== strpos( " \t;", $char ) || $brace || ( $start && '}' === $char ) ) {
+				$start = true;
+			} else {
+				$quote = $start && false !== strpos( '"\'', $char ) ? $char : '';
+				$start = false;
+			}
+		}
+
+		return '' === $quote ? $line : null;
 	}
 
 	/**
