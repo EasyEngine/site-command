@@ -1686,7 +1686,7 @@ class Site_PHP_Compat {
 			// The request stays: the check still reports cancelled when it gets to it.
 			return $this->doc( 'tool_error', is_string( $stopped ) ? $stopped : 'the running check did not stop within ' . $this->cancel_wait() . ' s' );
 		}
-		// A check that stopped for the request moved it to .taken, even before this run tried the lock.
+		// A check that stopped for the request added it to .taken, even before this run tried the lock.
 		$took  = (string) @file_get_contents( "$marker.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
 		$taken = 1 === preg_match( "/^$token$/m", $took );
 		@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
@@ -1801,10 +1801,17 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Move the cancel request this run stopped for to .taken: each waiting --cancel whose token is in it reads that as "stopped".
+	 * Add the tokens of the cancel request this run stopped for to .taken: each waiting --cancel whose token is in it reads that as "stopped".
 	 */
 	protected function take_request() {
-		@rename( $this->cancel_marker, "{$this->cancel_marker}.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
+		// Renamed first, so a token written meanwhile stays a new request; appended, so tokens a --cancel hasn't read yet stay.
+		$took = "{$this->cancel_marker}~" . getmypid();
+		if ( @rename( $this->cancel_marker, $took ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
+			$tokens = (string) file_get_contents( $took );
+			// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unwritten, the waiting --cancel says not_running.
+			@file_put_contents( "{$this->cancel_marker}.taken", $tokens, FILE_APPEND );
+			unlink( $took );
+		}
 		$this->cancel_marker = null;
 	}
 
