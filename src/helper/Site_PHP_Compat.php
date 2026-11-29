@@ -1577,7 +1577,7 @@ class Site_PHP_Compat {
 	protected static function release_layout_in( $code, $rel ) {
 		$base = self::resolve_in( $code, $rel );
 		$live = self::resolve_in( $code, ltrim( "$rel/current", '/' ) );
-		if ( null === $base || null === $live || ! is_link( "$base/current" ) || is_link( "$base/releases" ) ) {
+		if ( null === $base || null === $live || ! is_link( "$base/current" ) ) {
 			return false;
 		}
 
