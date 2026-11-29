@@ -125,6 +125,12 @@ class Site_PHP_Compat {
 	/** EE's own config/nginx/custom/admin-tools.conf (site-type-wp templates/config/nginx/admin-tools.conf.mustache). */
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
+	/**
+	 * One part of an ini section name as PHP's scanner reads it: a double-quoted string with the blanks around it, a
+	 * single-quoted one, a run of other characters (`\` and `$` take the next one along), or a `${VAR}`.
+	 */
+	const INI_SECTION_PART = '[ \t]*+"(?:[^"\\\\]|\\\\.)*+"[ \t]*+|\'[^\']++\'|(?:[^$;"\'\]\\\\\n\r]|\\\\.|\$\\\\[^\\\\$]|\$[^{])++|\$\{[^}]*+\}';
+
 	/** A `.` or `..` path segment, or one a variable right after it may end. */
 	const DOT_SEGMENT = '#(?:^|/)\.\.?(?:/|\$|$)#';
 
@@ -1166,9 +1172,8 @@ class Site_PHP_Compat {
 					return;
 				}
 				foreach ( explode( "\r", $line ) as $part ) {
-					if ( preg_match( '/^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\]]*\][ \t]*)*\[([^\]]*)\]/', $part, $header ) ) {
-						// PHP joins a header's quoted parts and drops the blanks before a quote and after the last one: [ "www" ] is [www].
-						$name           = str_replace( [ '"', "'" ], '', preg_replace( '/[ \t]+(?=["\'])|(?<=["\'])[ \t]+$/', '', $header[1] ) );
+					$name = self::section_name( $part );
+					if ( null !== $name ) {
 						$this->fpm_pool = $fpm ? $name : $this->fpm_pool;
 						$special        = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $name );
 					}
@@ -1179,6 +1184,31 @@ class Site_PHP_Compat {
 		if ( ! $read ) {
 			$this->settings[] = 'a PHP config file this check can\'t read';
 		}
+	}
+
+	/**
+	 * @param string $line One line of an ini or FPM file.
+	 *
+	 * @return string|null The name of the last section header it starts with, joined from its parts as PHP does, or null.
+	 */
+	protected static function section_name( $line ) {
+		$part = '(?:' . self::INI_SECTION_PART . ')*+';
+		if ( ! preg_match( "/^(?:\xEF\xBB\xBF)?[ \t]*(?:\\[$part\\][ \t]*)*\\[($part)\\]/", $line, $header ) ) {
+			return null;
+		}
+		preg_match_all( '/' . self::INI_SECTION_PART . '/', $header[1], $parts );
+		$name = '';
+		foreach ( $parts[0] as $text ) {
+			if ( preg_match( '/^[ \t]*"(.*)"[ \t]*$/s', $text, $quoted ) ) {
+				// Inside double quotes PHP drops the backslash of \" \\ and \$ only.
+				$text = preg_replace( '/\\\\(["\\\\$])/', '$1', $quoted[1] );
+			} elseif ( "'" === $text[0] ) {
+				$text = substr( $text, 1, -1 );
+			}
+			$name .= $text;
+		}
+
+		return $name;
 	}
 
 	/**
@@ -2298,7 +2328,7 @@ class Site_PHP_Compat {
 		$text    = str_replace( [ "\r\n", "\r" ], "\n", preg_replace( '/^\xEF\xBB\xBF/', '', $text ) );
 		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding|short_open_tag)';
 		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`).
-		$section = '(?:\[[^\]\n]*\][ \t]*)*';
+		$section = '(?:\[(?:' . self::INI_SECTION_PART . ')*+\][ \t]*)*';
 		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|listen|security\.limit_extensions))';
 		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : '()' . $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
 		$out     = [];
