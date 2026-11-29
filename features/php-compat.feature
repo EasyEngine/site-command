@@ -137,12 +137,14 @@ Feature: Check the PHP compatibility of a site's code
     When I write "[www]\nphp_admin_flag[short_open_tag] = off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
     And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
     Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
     # With the ini Off, a pool's php_admin_flag on decides.
     When I write "short_open_tag = Off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
     And I write "[www]\nphp_admin_flag[short_open_tag] = on\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
     And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
     Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
 
   Scenario: --output writes a root-owned 0600 report that matches the summary
