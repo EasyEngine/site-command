@@ -1147,8 +1147,8 @@ class Site_PHP_Compat {
 				}
 				foreach ( explode( "\r", $line ) as $part ) {
 					if ( preg_match( '/^(?:\xEF\xBB\xBF)?[ \t]*(?:\[[^\]]*\][ \t]*)*\[([^\]]*)\]/', $part, $header ) ) {
-						// PHP joins a header's quoted parts and drops the blanks before a quote: ["www"] is [www].
-						$name           = str_replace( [ '"', "'" ], '', preg_replace( '/[ \t]+(?=["\'])/', '', $header[1] ) );
+						// PHP joins a header's quoted parts and drops the blanks before a quote and after the last one: [ "www" ] is [www].
+						$name           = str_replace( [ '"', "'" ], '', preg_replace( '/[ \t]+(?=["\'])|(?<=["\'])[ \t]+$/', '', $header[1] ) );
 						$this->fpm_pool = $fpm ? $name : $this->fpm_pool;
 						$special        = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $name );
 					}
