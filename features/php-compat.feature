@@ -352,7 +352,8 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'bin/ee site php-compat bh-site-command-191.test --php=8.4 --estimate --format=json'
     Then the command should succeed
     When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4 --format=json' in the background
-    And I wait up to 120 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-191.test | grep -qx true" succeeds
+    # Paused, the scan can't finish before the delete stops it: Docker still reports a paused container as running.
+    And I wait up to 120 seconds until the command "docker pause ee-php-compat-bh-site-command-191.test" succeeds
     # Lock files site-command v3.11 left behind, which delete removes too.
     And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.estimate-lock/bh-site-command-191.test"
     And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel-lock/bh-site-command-191.test"
