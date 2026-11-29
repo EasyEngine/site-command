@@ -1188,7 +1188,8 @@ class Site_PHP_Compat {
 				foreach ( explode( "\r", $line ) as $part ) {
 					$names = self::section_names( $part );
 					if ( $names ) {
-						$this->fpm_pool = $fpm ? end( $names ) : $this->fpm_pool;
+						// PHP-FPM takes [WWW] as the [www] pool.
+						$this->fpm_pool = $fpm ? strtolower( end( $names ) ) : $this->fpm_pool;
 						$special        = $special || ! $fpm && preg_grep( '/^(?:path|host)/i', $names );
 					}
 					$pool     = $fpm ? $this->fpm_pool : null;
