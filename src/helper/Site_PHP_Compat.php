@@ -790,7 +790,7 @@ class Site_PHP_Compat {
 		$image = $this->image_config( isset( $info['Image'] ) ? (string) $info['Image'] : '' );
 		$this->command_settings( $info['Config'], $image );
 		$user       = isset( $info['Config']['User'] ) ? (string) $info['Config']['User'] : '';
-		$other_user = null !== $image && (string) ( $image['User'] ?? '' ) !== $user;
+		$other_user = null !== $image && self::user_id( (string) ( $image['User'] ?? '' ) ) !== self::user_id( $user );
 		// PHP may then read files the scanner's uid 33 can't, which the scanner skips without an entry.
 		if ( $other_user || ! empty( $info['HostConfig']['GroupAdd'] ) ) {
 			$why                = 'the php container\'s user or groups differ from its image\'s, so PHP may read files this check can\'t';
@@ -814,6 +814,19 @@ class Site_PHP_Compat {
 		}
 
 		return self::php_config_files( $config );
+	}
+
+	/**
+	 * @param string $user A container's user: name or uid, and an optional group.
+	 *
+	 * @return string The same identity in one spelling: www-data, uid and gid 33 in EE's php images, as 33, and group 33 of uid 33 dropped.
+	 */
+	protected static function user_id( $user ) {
+		list( $uid, $gid ) = array_pad( explode( ':', $user, 2 ), 2, '' );
+		$uid               = 'www-data' === $uid ? '33' : $uid;
+		$gid               = 'www-data' === $gid ? '33' : $gid;
+
+		return '' === $gid || ( '33' === $uid && '33' === $gid ) ? $uid : "$uid:$gid";
 	}
 
 	/**
