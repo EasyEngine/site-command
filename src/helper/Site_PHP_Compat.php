@@ -1186,10 +1186,10 @@ class Site_PHP_Compat {
 					return;
 				}
 				foreach ( explode( "\r", $line ) as $part ) {
-					$name = self::section_name( $part );
-					if ( null !== $name ) {
-						$this->fpm_pool = $fpm ? $name : $this->fpm_pool;
-						$special        = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $name );
+					$names = self::section_names( $part );
+					if ( $names ) {
+						$this->fpm_pool = $fpm ? end( $names ) : $this->fpm_pool;
+						$special        = $special || ! $fpm && preg_grep( '/^(?:path|host)/i', $names );
 					}
 					$this->read_setting_line( $part, $fpm ? $this->fpm_pool : null, $special, $chains );
 				}
@@ -1203,26 +1203,28 @@ class Site_PHP_Compat {
 	/**
 	 * @param string $line One line of an ini or FPM file.
 	 *
-	 * @return string|null The name of the last section header it starts with, joined from its parts as PHP does, or null.
+	 * @return string[] The names of the section headers it starts with, each joined from its parts as PHP does.
 	 */
-	protected static function section_name( $line ) {
+	protected static function section_names( $line ) {
 		$part = '(?:' . self::INI_SECTION_PART . ')*+';
-		if ( ! preg_match( "/^(?:\xEF\xBB\xBF)?[ \t]*(?:\\[$part\\][ \t]*)*\\[($part)\\]/", $line, $header ) ) {
-			return null;
-		}
-		preg_match_all( '/' . self::INI_SECTION_PART . '/', $header[1], $parts );
-		$name = '';
-		foreach ( $parts[0] as $text ) {
-			if ( preg_match( '/^[ \t]*"(.*)"[ \t]*$/s', $text, $quoted ) ) {
-				// Inside double quotes PHP drops the backslash of \" \\ and \$ only.
-				$text = preg_replace( '/\\\\(["\\\\$])/', '$1', $quoted[1] );
-			} elseif ( "'" === $text[0] ) {
-				$text = substr( $text, 1, -1 );
+		preg_match_all( "/\\G(?:^\xEF\xBB\xBF)?[ \t]*\\[($part)\\]/", $line, $headers );
+		$names = [];
+		foreach ( $headers[1] as $header ) {
+			preg_match_all( '/' . self::INI_SECTION_PART . '/', $header, $parts );
+			$name = '';
+			foreach ( $parts[0] as $text ) {
+				if ( preg_match( '/^[ \t]*"(.*)"[ \t]*$/s', $text, $quoted ) ) {
+					// Inside double quotes PHP drops the backslash of \" \\ and \$ only.
+					$text = preg_replace( '/\\\\(["\\\\$])/', '$1', $quoted[1] );
+				} elseif ( "'" === $text[0] ) {
+					$text = substr( $text, 1, -1 );
+				}
+				$name .= $text;
 			}
-			$name .= $text;
+			$names[] = $name;
 		}
 
-		return $name;
+		return $names;
 	}
 
 	/**
