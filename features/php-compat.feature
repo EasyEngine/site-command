@@ -135,17 +135,21 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
     # PHP CLI (wp-cli, cron) reads no pool, so the ini On holds over a pool's php_admin_flag off.
     When I write "[www]\nphp_admin_flag[short_open_tag] = off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
-    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json --output={TMP}/sot-pool-off.json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And the JSON field "files_not_checked" in STDOUT should be "1"
+    And the file "{TMP}/sot-pool-off.json" should contain ""file":"views/list.tpl","reason":"php_tag""
     # With the ini Off, a pool's php_admin_flag on decides.
     When I write "short_open_tag = Off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
     And I write "[www]\nphp_admin_flag[short_open_tag] = on\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
-    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json --output={TMP}/sot-pool-on.json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And the JSON field "files_not_checked" in STDOUT should be "1"
+    And the file "{TMP}/sot-pool-on.json" should contain ""file":"views/list.tpl","reason":"php_tag""
 
   Scenario: --output writes a root-owned 0600 report that matches the summary
     Given the compat-scanner image is available
