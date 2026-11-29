@@ -116,6 +116,29 @@ Feature: Check the PHP compatibility of a site's code
     And STDOUT should not contain "WordPress core"
     And STDOUT should match "/\nThis is static analysis with PHPCompatibility [^\n]+\. Its coverage isn't complete and it can't see breakage that only shows at runtime\.\n$/"
 
+  # Off, PHP prints the template as text; on, it runs each(), which PHP 8.0 removed.
+  Scenario: short_open_tag from the site's PHP config decides whether short-tag code is checked
+    Given the compat-scanner image is available
+    And the site "bh-site-command-197.test" exists, created with "--type=php"
+    And I write "<?php\ninclude __DIR__ . '/views/list.tpl';\n" to the file "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot/index.php"
+    And I write "<html>\n<? $a = [ 1 ]; each( $a ); ?>\n" to the file "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot/views/list.tpl"
+    And I make everything under "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot" readable by everyone
+    And I write "short_open_tag = Off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
+    When I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should be "true"
+    When I write "short_open_tag = On\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    # A pool's php_admin_flag outranks the ini file.
+    When I write "[www]\nphp_admin_flag[short_open_tag] = off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should be "true"
+
   Scenario: --output writes a root-owned 0600 report that matches the summary
     Given the compat-scanner image is available
     And the site "bh-site-command-181.test" exists, created with "--type=php"
