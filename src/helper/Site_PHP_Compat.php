@@ -1320,7 +1320,8 @@ class Site_PHP_Compat {
 
 	/**
 	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
-	 * or none when the record isn't a served root, or config/nginx/ or an include_path names a path in a releases/ folder.
+	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder, or an
+	 * unsure read has a root or PHP script path outside the record's `current` link.
 	 *
 	 * @param object $site_data Site record.
 	 *
@@ -1349,7 +1350,7 @@ class Site_PHP_Compat {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					$prefix = self::variable_prefix( $name, $args );
+					$prefix = self::path_prefix( $name, $args );
 					if ( null !== $prefix ) {
 						$prefixes[] = $prefix;
 					}
@@ -1399,10 +1400,10 @@ class Site_PHP_Compat {
 			// An unsure read may have missed where nginx passes PHP: then every pool counts.
 			$this->fastcgi = [];
 		}
-		// A variable above the record's `current` link can lead nginx into any release; any variable already makes the read unsure.
+		// Unsure, a root or a variable outside the record's `current` link can lead nginx into any release, through another link too.
 		$live = preg_match( '#^(.*?/current)(?:/|$)#', $db, $m ) ? $m[1] : null;
 		foreach ( $prefixes as $prefix ) {
-			$releases = $releases || ( null !== $live && 0 !== strpos( $prefix, "$live/" ) );
+			$releases = $releases || ( ! $sure && null !== $live && 0 !== strpos( $prefix, "$live/" ) );
 		}
 		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
 		$none         = $releases || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
@@ -1427,18 +1428,27 @@ class Site_PHP_Compat {
 	 * @param string   $name An nginx directive.
 	 * @param string[] $args Its arguments.
 	 *
-	 * @return string|null The literal path before the first variable of a root, alias or PHP script path, or null without one.
+	 * @return string|null For a root, alias or PHP script path under /var/www: the path with a trailing `/`, or the literal
+	 *                     part before its first variable; null for any other.
 	 */
-	protected static function variable_prefix( $name, array $args ) {
+	protected static function path_prefix( $name, array $args ) {
 		$script = 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true );
 		$value  = $script ? $args[1] : null;
 		if ( ( 'root' === $name || 'alias' === $name ) && isset( $args[0] ) ) {
 			$value = $args[0];
 		}
-		if ( null === $value || false === strpos( $value, '$' ) || preg_match( self::NGINX_ROOT_VARS, $value ) ) {
+		if ( null === $value || preg_match( self::NGINX_ROOT_VARS, $value ) ) {
 			return null;
 		}
 		$path = self::container_path( $value );
+		if ( false === strpos( $path, '$' ) && null === self::www_rel( $path ) ) {
+			// Outside /var/www nginx serves no site code (an error page's root).
+			return null;
+		}
+		if ( false === strpos( $path, '$' ) ) {
+			// A `..` may climb out of `current`.
+			return self::odd_path( $path ) ? '' : "$path/";
+		}
 		// nginx's URI variables start with `/`, so they can't lengthen the last directory name.
 		$slash = preg_match( '#^[^$]*[^/$]\$\{?(?:fastcgi_script_name|uri|document_uri)(?!\w)#', $path ) ? '/' : '';
 
