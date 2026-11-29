@@ -622,8 +622,12 @@ class Site_PHP_Compat {
 			return $this->doc( $doc['status'], 'tool_error' === $doc['status'] ? $doc['detail'] : null );
 		}
 
+		$estimate = $this->with_site( self::pick( $doc, self::ESTIMATE_KEYS ) );
+		// A JSON object even with nothing in it.
+		$estimate['inputs'] = (object) $estimate['inputs'];
+
 		return [
-			'doc'    => $this->with_site( self::pick( $doc, self::ESTIMATE_KEYS ) ),
+			'doc'    => $estimate,
 			'report' => null,
 		];
 	}
@@ -1798,7 +1802,7 @@ class Site_PHP_Compat {
 			'--user', '33:33',
 			// The scanner stops at the same report size EE accepts.
 			'-e', 'COMPAT_SITE=' . $this->site, '-e', 'COMPAT_IMAGE=' . $image, '-e', 'COMPAT_REPORT_MAX=' . self::REPORT_MAX,
-			// Always with `=`: an empty value means "not sure" or "none", while a bare name would pass EE's own environment.
+			// Always with `=`: an empty value means "none", while a bare name would pass EE's own environment.
 			'-e', 'COMPAT_SERVED=' . $this->served,
 			'-e', 'COMPAT_REQUIRE=' . implode( "\n", $this->require ),
 			'-e', 'COMPAT_EXTRA_ROOTS=' . implode( "\n", $this->extra_roots ),
