@@ -164,6 +164,9 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
+	/** @var bool Whether an include_path of the site's PHP config leads into a releases/ folder. */
+	protected $release_include = false;
+
 	/** @var string The FPM pool the next line of an FPM file is in: FPM keeps the last [pool] header across the files it includes. */
 	protected $fpm_pool = '';
 
@@ -748,14 +751,15 @@ class Site_PHP_Compat {
 		if ( is_string( $config ) ) {
 			return $config;
 		}
+		// First: an include_path into a release decides what read_nginx_roots() sends.
+		$this->read_php_settings( $config );
 		list( $hint, $sure ) = $this->read_nginx_roots( $site_data );
 		$rel                 = (string) self::www_rel( $hint );
 		$this->scan_path     = $hint;
 		if ( 'wp' === $site_data->site_type ) {
 			$this->scan_path = '/var/www/' . $this->wordpress_hint( $code, $rel );
 		}
-		$this->old_releases_served = $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
-		$this->read_php_settings( $config );
+		$this->old_releases_served = '' !== $this->served && $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
 		if ( $this->settings ) {
 			$this->ee_entries[] = [ 'PHP settings', 'PHP settings this check can\'t follow: ' . implode( '; ', array_unique( $this->settings ) ) ];
 		}
@@ -1080,9 +1084,10 @@ class Site_PHP_Compat {
 	 * @param string[] $files php_config_files().
 	 */
 	protected function read_php_settings( array $files ) {
-		$this->require    = [];
-		$this->fpm_pool   = '';
-		$this->pool_files = array_filter(
+		$this->require         = [];
+		$this->release_include = false;
+		$this->fpm_pool        = '';
+		$this->pool_files      = array_filter(
 			$files,
 			function ( $path ) {
 				return 0 === strpos( $path, '/usr/local/etc/php-fpm.d/' );
@@ -1248,7 +1253,8 @@ class Site_PHP_Compat {
 				}
 				return;
 			case 'include_path':
-				// A bare include through it reaches the php image's own files or what the scan reads anyway.
+				// A bare include through it reaches the php image's own files or what the scan reads anyway, unless that is an old release.
+				$this->release_include = $this->release_include || self::into_releases( $value );
 				return;
 			case 'include':
 				$changed = ! in_array( $value, self::FPM_INCLUDES, true );
@@ -1311,7 +1317,7 @@ class Site_PHP_Compat {
 
 	/**
 	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
-	 * or none when the record isn't a served root or config/nginx/ names a path in a releases/ folder.
+	 * or none when the record isn't a served root, or config/nginx/ or an include_path names a path in a releases/ folder.
 	 *
 	 * @param object $site_data Site record.
 	 *
@@ -1323,7 +1329,7 @@ class Site_PHP_Compat {
 		$roots     = [];
 		$params    = [];
 		$first     = null;
-		$releases  = false;
+		$releases  = $this->release_include;
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
 		$sure      = ! $outside;
@@ -1385,12 +1391,16 @@ class Site_PHP_Compat {
 			// An unsure read may have missed where nginx passes PHP: then every pool counts.
 			$this->fastcgi = [];
 		}
-		// A release nginx serves by a literal path would be left out as old if the record's `current` were passed.
-		$none         = ! $sure && ( $releases || ! preg_match( self::ROOT_PATTERN, $db ) );
+		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
+		$none         = $releases || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
 		$this->served = $sure ? $served : $db;
 		if ( $none ) {
 			$this->served = '';
-			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so every release is checked." );
+			$why          = "Couldn't read config/nginx/ of {$this->site} for sure";
+			if ( $sure ) {
+				$why = "The nginx or PHP config of {$this->site} names a path in a releases/ folder";
+			}
+			EE::warning( "$why, so every release is checked." );
 		} elseif ( ! $sure ) {
 			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
 		} elseif ( $hint !== $db ) {
