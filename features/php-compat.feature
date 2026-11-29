@@ -290,7 +290,7 @@ Feature: Check the PHP compatibility of a site's code
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "errors" in STDOUT should be "0"
-    And the JSON field "checked.excluded_old_releases" in STDOUT should contain "releases/1"
+    And the JSON field "checked.excluded_old_releases.0" in STDOUT should be "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1"
     And STDERR should not contain "can lead into another release"
     # nginx reads this file from /var/www, so it may route PHP into any release.
     When I write "# routes\n" to the file "{SITES_DIR}/bh-site-command-198.test/app/site-routing.conf"
