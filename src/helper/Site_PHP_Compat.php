@@ -1191,7 +1191,15 @@ class Site_PHP_Compat {
 						$this->fpm_pool = $fpm ? end( $names ) : $this->fpm_pool;
 						$special        = $special || ! $fpm && preg_grep( '/^(?:path|host)/i', $names );
 					}
-					$this->read_setting_line( $part, $fpm ? $this->fpm_pool : null, $special, $chains );
+					$pool     = $fpm ? $this->fpm_pool : null;
+					$kind     = null === $pool ? 'ini' : 'fpm';
+					$settings = null === $names ? null : self::php_settings( $part, $kind );
+					// PCRE gives up on a line of thousands of headers (its JIT stack), which PHP still reads.
+					if ( null === $settings ) {
+						$this->settings[] = 'a line too long to read in the PHP config';
+						return;
+					}
+					$this->read_settings( $settings, $pool, $special, $chains );
 				}
 			}
 		);
@@ -1203,11 +1211,13 @@ class Site_PHP_Compat {
 	/**
 	 * @param string $line One line of an ini or FPM file.
 	 *
-	 * @return string[] The names of the section headers it starts with, each joined from its parts as PHP does.
+	 * @return string[]|null The names of the section headers it starts with, each joined from its parts as PHP does; null when PCRE fails.
 	 */
 	protected static function section_names( $line ) {
 		$part = '(?:' . self::INI_SECTION_PART . ')*+';
-		preg_match_all( "/\\G(?:^\xEF\xBB\xBF)?[ \t]*\\[($part)\\]/", $line, $headers );
+		if ( false === preg_match_all( "/\\G(?:^\xEF\xBB\xBF)?[ \t]*\\[($part)\\]/", $line, $headers ) ) {
+			return null;
+		}
 		$names = [];
 		foreach ( $headers[1] as $header ) {
 			preg_match_all( '/' . self::INI_SECTION_PART . '/', $header, $parts );
@@ -1228,13 +1238,13 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string      $line    One line of an ini or FPM file.
-	 * @param string|null $pool    The FPM pool it is in, or null in an ini file.
-	 * @param bool        $special Whether it is in an ini [PATH=] or [HOST=] section.
-	 * @param string[]    $chains  As read_config_file().
+	 * @param array[]     $settings One line's settings, as php_settings() gives them.
+	 * @param string|null $pool     The FPM pool it is in, or null in an ini file.
+	 * @param bool        $special  Whether it is in an ini [PATH=] or [HOST=] section.
+	 * @param string[]    $chains   As read_config_file().
 	 */
-	protected function read_setting_line( $line, $pool, $special, array $chains ) {
-		foreach ( self::php_settings( $line, null === $pool ? 'ini' : 'fpm' ) as list( $key, $value, $quoted, $admin ) ) {
+	protected function read_settings( array $settings, $pool, $special, array $chains ) {
+		foreach ( $settings as list( $key, $value, $quoted, $admin ) ) {
 			// PHP expands `${VAR}` from an environment this check doesn't read.
 			$on   = false === strpos( $value, '${' ) ? self::ini_on( $value ) : null;
 			$slot = $admin ? 'admin' : 'value';
@@ -1266,13 +1276,14 @@ class Site_PHP_Compat {
 	protected function read_php_value( $text ) {
 		// PHP's ini scanner ends a line at a bare \r too.
 		$text = str_replace( [ "\r\n", "\r" ], "\n", $text );
-		// A variable where a key can stand may hold any setting.
-		if ( preg_match( '/^[^=\n]*\$/m', $text ) ) {
+		$settings = self::php_settings( $text, 'ini' );
+		// A variable where a key can stand, or text PCRE fails on, may hold any setting.
+		if ( null === $settings || preg_match( '/^[^=\n]*\$/m', $text ) ) {
 			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
 			$this->short_open_tag['section'] = true;
 			$this->include_paths[]           = '$';
 		}
-		foreach ( self::php_settings( $text, 'ini' ) as list( $key, $value, $quoted ) ) {
+		foreach ( (array) $settings as list( $key, $value, $quoted ) ) {
 			if ( 'short_open_tag' !== $key ) {
 				$this->php_setting( $key, $value, $quoted );
 			} elseif ( false !== strpos( $value, '$' ) || self::ini_on( $value ) ) {
@@ -2337,7 +2348,7 @@ class Site_PHP_Compat {
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
 	 *
-	 * @return array[] [ key, value (unquoted), whether it was quoted, whether it is a php_admin_* ] each.
+	 * @return array[]|null [ key, value (unquoted), whether it was quoted, whether it is a php_admin_* ] each; null when PCRE fails.
 	 */
 	public static function php_settings( $text, $kind ) {
 		// PHP's ini scanner ends a line at \r\n, \n or a bare \r; a UTF-8 BOM before the first key is skipped.
@@ -2348,7 +2359,9 @@ class Site_PHP_Compat {
 		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|listen|security\.limit_extensions))';
 		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : '()' . $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
 		$out     = [];
-		preg_match_all( $pattern, $text, $all, PREG_SET_ORDER );
+		if ( false === preg_match_all( $pattern, $text, $all, PREG_SET_ORDER ) ) {
+			return null;
+		}
 		foreach ( $all as $m ) {
 			$value  = trim( $m[4] );
 			$quoted = false;
