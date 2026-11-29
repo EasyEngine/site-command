@@ -1187,6 +1187,10 @@ class Site_PHP_Compat {
 				}
 				foreach ( explode( "\r", $line ) as $part ) {
 					$names = self::section_names( $part );
+					if ( self::opens_section( $part ) ) {
+						$this->settings[]                = 'a PHP config section header that spans lines';
+						$this->short_open_tag['section'] = true;
+					}
 					if ( $names ) {
 						// PHP-FPM takes [WWW] as the [www] pool.
 						$this->fpm_pool = $fpm ? strtolower( end( $names ) ) : $this->fpm_pool;
@@ -1236,6 +1240,17 @@ class Site_PHP_Compat {
 		}
 
 		return $names;
+	}
+
+	/**
+	 * @param string $line One line of an ini or FPM file.
+	 *
+	 * @return bool Whether a section name's quote stays open at its end: PHP reads on into the next line, header and settings alike.
+	 */
+	protected static function opens_section( $line ) {
+		$part = '(?:' . self::INI_SECTION_PART . ')*+';
+
+		return 1 === preg_match( "/^(?:\xEF\xBB\xBF)?(?:[ \t]*+\[{$part}\])*+[ \t]*+\[{$part}[ \t]*+[\"']/", $line );
 	}
 
 	/**
