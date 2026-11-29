@@ -125,6 +125,9 @@ class Site_PHP_Compat {
 	/** EE's own config/nginx/custom/admin-tools.conf (site-type-wp templates/config/nginx/admin-tools.conf.mustache). */
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
+	/** A `.` or `..` path segment, or one a variable right after it may end. */
+	const DOT_SEGMENT = '#(?:^|/)\.\.?(?:/|\$|$)#';
+
 	/** nginx's own root variables at the start of a path: they keep PHP under the root. */
 	const NGINX_ROOT_VARS = '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/';
 
@@ -1506,15 +1509,15 @@ class Site_PHP_Compat {
 	 *                     segment or a leading variable can take it anywhere; null outside /var/www, where no site code is.
 	 */
 	protected static function live_prefix( $path ) {
+		// Also after a variable or outside /var/www: `..` can lead from anywhere into a release.
+		if ( preg_match( self::DOT_SEGMENT, $path ) ) {
+			return '';
+		}
 		$literal = strstr( $path, '$', true );
 		if ( false === $literal ) {
-			if ( null === self::www_rel( $path ) ) {
-				return null;
-			}
-
-			return self::odd_path( $path ) ? '' : "$path/";
+			return null === self::www_rel( $path ) ? null : "$path/";
 		}
-		if ( '' === $literal || self::odd_path( $literal ) || 0 === strpos( '/var/www/', $literal ) ) {
+		if ( '' === $literal || 0 === strpos( '/var/www/', $literal ) ) {
 			return '';
 		}
 		if ( 0 !== strpos( $literal, '/var/www/' ) ) {
@@ -1600,7 +1603,7 @@ class Site_PHP_Compat {
 	 * @return bool Whether it holds a variable, or a `.` or `..` segment that can lead into /var/www from any path.
 	 */
 	protected static function odd_path( $path ) {
-		return false !== strpos( $path, '$' ) || preg_match( '#(?:^|/)\.\.?(?:/|$)#', $path );
+		return false !== strpos( $path, '$' ) || preg_match( self::DOT_SEGMENT, $path );
 	}
 
 	/**
