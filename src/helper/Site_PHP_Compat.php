@@ -2716,15 +2716,12 @@ class Site_PHP_Compat {
 	protected function scoped( array $doc, array $report ) {
 		// Only EE sets these; the scanner can't.
 		unset( $doc['checked'], $doc['not_checked'], $doc['wordpress'], $doc['ignored'] );
-		$excluded = [];
-		foreach ( array_slice( $this->old_releases, 0, self::NOT_CHECKED_STDOUT ) as $dir ) {
-			$excluded[] = self::cut( $this->host_name( $dir ) );
-		}
 		$doc['checked']           = [
-			'dir'                   => self::clean( rtrim( $this->app_path, '/' ) ),
-			'components'            => $doc['components_checked'],
-			'files'                 => $doc['files_checked'],
-			'excluded_old_releases' => $excluded,
+			'dir'                        => self::clean( rtrim( $this->app_path, '/' ) ),
+			'components'                 => $doc['components_checked'],
+			'files'                      => $doc['files_checked'],
+			'excluded_old_releases'      => array_map( [ $this, 'host_name' ], $this->old_releases ),
+			'excluded_old_releases_more' => 0,
 		];
 		$doc['not_checked']       = array_map(
 			function ( $entry ) {
@@ -2961,8 +2958,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * The summary as stdout prints it: fixed-size, so not_checked keeps its first NOT_CHECKED_STDOUT entries, each string
-	 * cut to NOT_CHECKED_CHARS characters, and not_checked_more counts the rest (the --output report has them all).
+	 * The summary as stdout prints it, fixed-size: not_checked and excluded_old_releases keep their first NOT_CHECKED_STDOUT entries, cut to NOT_CHECKED_CHARS characters, and their _more keys count the rest (the --output report has them all).
 	 *
 	 * @param array $summary Full summary.
 	 *
@@ -2987,6 +2983,10 @@ class Site_PHP_Compat {
 		$summary['not_checked_more'] = max( 0, count( $all ) - self::NOT_CHECKED_STDOUT );
 		// Each ignored entry is already cut; a site with many leftover phars mustn't grow stdout.
 		$summary['ignored'] = array_slice( $summary['ignored'], 0, self::NOT_CHECKED_STDOUT );
+		$old                = $summary['checked']['excluded_old_releases'];
+
+		$summary['checked']['excluded_old_releases']      = array_map( [ __CLASS__, 'cut' ], array_slice( $old, 0, self::NOT_CHECKED_STDOUT ) );
+		$summary['checked']['excluded_old_releases_more'] = max( 0, count( $old ) - self::NOT_CHECKED_STDOUT );
 
 		return $summary;
 	}
@@ -3312,9 +3312,10 @@ class Site_PHP_Compat {
 				$branch = $this->wordpress['branch'];
 				$line  .= ' ' . ( $why ? $why[0] : "WordPress $branch supports PHP $target, by WordPress's own list." );
 			}
-			if ( $this->old_releases ) {
-				$old   = implode( ', ', array_map( [ $this, 'host_name' ], $this->old_releases ) );
-				$line .= " Old releases nginx doesn't serve aren't checked: $old.";
+			$old = $doc['checked']['excluded_old_releases'];
+			if ( $old ) {
+				$more  = $doc['checked']['excluded_old_releases_more'];
+				$line .= " Old releases nginx doesn't serve aren't checked: " . implode( ', ', $old ) . ( $more ? ", and $more more" : '' ) . '.';
 			}
 			return [ $line . ( $doc['warnings'] > 0 ? ' ' . self::count_of( $doc['warnings'], 'warning' ) . '.' : '' ) ];
 		}
