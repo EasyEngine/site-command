@@ -126,6 +126,9 @@ class Site_PHP_Compat {
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
 	// The extensions the scanner reads as code (compat-scanner CODE_EXTENSIONS), for mounts and FPM's limit_extensions.
+	/** nginx's own root variables at the start of a path: they keep PHP under the root. */
+	const NGINX_ROOT_VARS = '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/';
+
 	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
 	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
 
@@ -1330,6 +1333,7 @@ class Site_PHP_Compat {
 		$params    = [];
 		$first     = null;
 		$releases  = $this->release_include;
+		$prefixes  = [];
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
 		$sure      = ! $outside;
@@ -1341,9 +1345,13 @@ class Site_PHP_Compat {
 			}
 			$read = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, $main ) {
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$prefixes, $main ) {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
+					}
+					$prefix = self::variable_prefix( $name, $args );
+					if ( null !== $prefix ) {
+						$prefixes[] = $prefix;
 					}
 					// A `server` with an argument is an upstream's; `server {` has none.
 					if ( ( 'fastcgi_pass' === $name || 'server' === $name ) && isset( $args[0] ) ) {
@@ -1351,7 +1359,7 @@ class Site_PHP_Compat {
 					}
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
-						if ( ! preg_match( '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/', $args[1] ) ) {
+						if ( ! preg_match( self::NGINX_ROOT_VARS, $args[1] ) ) {
 							$params[] = self::container_path( $args[1] );
 						}
 						return;
@@ -1391,6 +1399,11 @@ class Site_PHP_Compat {
 			// An unsure read may have missed where nginx passes PHP: then every pool counts.
 			$this->fastcgi = [];
 		}
+		// A variable above the record's `current` link can lead nginx into any release; any variable already makes the read unsure.
+		$live = preg_match( '#^(.*?/current)(?:/|$)#', $db, $m ) ? $m[1] : null;
+		foreach ( $prefixes as $prefix ) {
+			$releases = $releases || ( null !== $live && 0 !== strpos( $prefix, "$live/" ) );
+		}
 		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
 		$none         = $releases || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
 		$this->served = $sure ? $served : $db;
@@ -1408,6 +1421,28 @@ class Site_PHP_Compat {
 		}
 
 		return [ $hint, $sure ];
+	}
+
+	/**
+	 * @param string   $name An nginx directive.
+	 * @param string[] $args Its arguments.
+	 *
+	 * @return string|null The literal path before the first variable of a root, alias or PHP script path, or null without one.
+	 */
+	protected static function variable_prefix( $name, array $args ) {
+		$script = 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true );
+		$value  = $script ? $args[1] : null;
+		if ( ( 'root' === $name || 'alias' === $name ) && isset( $args[0] ) ) {
+			$value = $args[0];
+		}
+		if ( null === $value || false === strpos( $value, '$' ) || preg_match( self::NGINX_ROOT_VARS, $value ) ) {
+			return null;
+		}
+		$path = self::container_path( $value );
+		// nginx's URI variables start with `/`, so they can't lengthen the last directory name.
+		$slash = preg_match( '#^[^$]*[^/$]\$\{?(?:fastcgi_script_name|uri|document_uri)(?!\w)#', $path ) ? '/' : '';
+
+		return strstr( $path, '$', true ) . $slash;
 	}
 
 	/**
