@@ -3,6 +3,7 @@
 namespace EE\Site\Type;
 
 use EE;
+use EE\Model\Site;
 use Symfony\Component\Process\Exception\ProcessSignaledException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
@@ -681,10 +682,12 @@ class Site_PHP_Compat {
 	}
 
 	/**
+	 * @param string|null $site Site; this run's when null.
+	 *
 	 * @return string The scan container's name; core's `ee cli update` looks for it too.
 	 */
-	protected function container_name() {
-		return 'ee-php-compat-' . $this->site;
+	protected function container_name( $site = null ) {
+		return 'ee-php-compat-' . ( $site ?? $this->site );
 	}
 
 	/**
@@ -2209,6 +2212,7 @@ class Site_PHP_Compat {
 		if ( null === $parent ) {
 			return null;
 		}
+		$this->remove_orphans( $parent );
 		$site_dir = $parent . '/' . $this->site;
 		if ( ! $this->own_dir( $site_dir ) ) {
 			EE::debug( "Refusing $site_dir as a temporary directory: not a directory of this user with mode 0700." );
@@ -2248,6 +2252,21 @@ class Site_PHP_Compat {
 		foreach ( array_diff( (array) @scandir( $site_dir ), [ '.', '..', false ] ) as $entry ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- an unreadable dir has nothing to remove.
 			EE::debug( "Removing the leftover temporary directory $site_dir/" . self::clean( $entry ) . '.' );
 			$this->remove_tree( "$site_dir/$entry" );
+		}
+	}
+
+	/**
+	 * Remove the per-site directories of sites deleted since, which a delete keeps when it can't stop their container.
+	 *
+	 * @param string $parent temp_parent().
+	 */
+	protected function remove_orphans( $parent ) {
+		foreach ( self::entries( $parent ) as $site ) {
+			// A container still there may still write to its /out.
+			if ( '.' !== $site[0] && ! Site::find( $site ) && false === $this->container_status( $this->container_name( $site ) ) ) {
+				EE::debug( 'Removing the temporary directory of the deleted site ' . self::clean( $site ) . '.' );
+				$this->remove_tree( "$parent/$site" );
+			}
 		}
 	}
 
