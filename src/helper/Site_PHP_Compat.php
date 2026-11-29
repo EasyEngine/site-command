@@ -336,16 +336,12 @@ class Site_PHP_Compat {
 			} else {
 				$result = $this->run_scan( $site_data, (int) $timeout, $output );
 			}
-			// A check stopped by --cancel fails in whichever step it was in; report the cancel instead.
-			if ( ! $this->cancel && 'ok' !== $result['doc']['status'] && $this->cancel_requested() ) {
-				$result = $this->cancelled();
-			}
 			$this->result_status = $result['doc']['status'];
 		} finally {
 			$this->cleanup();
 		}
 		if ( $this->late_cancel ) {
-			// The request came while this scan cleaned up; --cancel reads its removal as stopped, so say the same.
+			// A check stopped by --cancel fails in whichever step it was in, and cleanup() took the request: report the cancel.
 			$result = $this->doc( 'cancelled' );
 		}
 
@@ -578,7 +574,7 @@ class Site_PHP_Compat {
 		} catch ( \Exception $e ) {
 			EE::debug( 'php-compat report: ' . self::clean( $e->getMessage() ) );
 		}
-		// The scanner never prints invalid UTF-8; the decode above only substitutes it, and --output publishes these bytes as they are.
+		// The scanner never prints invalid UTF-8, so a report with it is corrupt; the decode above would only substitute it.
 		if ( ! is_array( $report ) || 1 !== preg_match( '//u', $raw ) || ! $this->valid_report( $report, $doc ) ) {
 			return null;
 		}
@@ -3775,8 +3771,7 @@ class Site_PHP_Compat {
 				@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually gone already.
 			}
 		}
-		// Still holding the lock: a --cancel that came during cleanup gets the same answer as this scan prints. An ok result
-		// stands; its request is then left for --cancel to read as not_running.
+		// Still holding the lock, so a waiting --cancel gets the answer this run prints; an ok result stands and leaves the request.
 		if ( null !== $this->result_status && ! in_array( $this->result_status, [ 'ok', 'cancelled' ], true ) && $this->cancel_requested() ) {
 			$this->take_request();
 			$this->late_cancel = true;
