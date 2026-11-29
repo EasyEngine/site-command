@@ -200,6 +200,8 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "site" in STDOUT should be "bh-site-command-185.test"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should contain "EE's record of bh-site-command-185.test has /var/www/htdocs as its public directory, but nginx serves /var/www/htdocs/current"
+    # EE's own admin-tools.conf and the stock nginx files leave nginx's root sure.
+    And STDERR should not contain "Couldn't read config/nginx/"
     When I run 'cd {SITES_DIR}/bh-site-command-185.test/app/htdocs && {EE} site php-compat --php=8.4 --estimate --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
@@ -221,6 +223,13 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should not contain "nginx serves"
+    And STDERR should not contain "Couldn't read config/nginx/"
+    # A root nginx fills in at run time: the record's public directory is used, with a warning.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
     Given the compat-scanner image is available

@@ -146,7 +146,7 @@ class Site_PHP_Compat {
 	/** @var string Path argument for the scanner (under /var/www): the WordPress root, or the root nginx serves. */
 	protected $scan_path = '';
 
-	/** @var string COMPAT_SERVED: the one root nginx serves, or '' when config/nginx/ doesn't say so for sure. */
+	/** @var string COMPAT_SERVED: the one root nginx serves, or the record's public directory when config/nginx/ doesn't say so for sure. */
 	protected $served = '';
 
 	/** @var string[] --mount arguments for the php container's mounts the scanner gets too. */
@@ -721,13 +721,13 @@ class Site_PHP_Compat {
 		if ( is_string( $config ) ) {
 			return $config;
 		}
-		$hint            = $this->read_nginx_roots( $site_data );
-		$rel             = (string) self::www_rel( $hint );
-		$this->scan_path = $hint;
+		list( $hint, $sure ) = $this->read_nginx_roots( $site_data );
+		$rel                 = (string) self::www_rel( $hint );
+		$this->scan_path     = $hint;
 		if ( 'wp' === $site_data->site_type ) {
 			$this->scan_path = '/var/www/' . $this->wordpress_hint( $code, $rel );
 		}
-		$this->old_releases_served = '' !== $this->served && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
+		$this->old_releases_served = $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
 		$this->read_php_settings( $config );
 		if ( $this->settings ) {
 			$this->ee_entries[] = [ 'PHP settings', 'PHP settings this check can\'t follow: ' . implode( '; ', array_unique( $this->settings ) ) ];
@@ -1037,8 +1037,8 @@ class Site_PHP_Compat {
 				$this->settings[] = 'a linked PHP config file this check can\'t follow';
 				continue;
 			}
-			$fpm = '.conf' === substr( $path, -5 );
-			self::each_line(
+			$fpm  = '.conf' === substr( $path, -5 );
+			$read = self::each_line(
 				$file,
 				function ( $line ) use ( $fpm ) {
 					if ( null === $line ) {
@@ -1050,6 +1050,9 @@ class Site_PHP_Compat {
 					}
 				}
 			);
+			if ( ! $read ) {
+				$this->settings[] = 'a PHP config file this check can\'t read';
+			}
 		}
 	}
 
@@ -1105,11 +1108,16 @@ class Site_PHP_Compat {
 	 *
 	 * @param string   $path File.
 	 * @param callable $line Called per line.
+	 *
+	 * @return bool False when it is a regular file that can't be opened.
 	 */
 	protected static function each_line( $path, callable $line ) {
-		$handle = is_file( $path ) ? @fopen( $path, 'rb' ) : false; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unreadable reads nothing.
+		if ( ! is_file( $path ) ) {
+			return true;
+		}
+		$handle = @fopen( $path, 'rb' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the return value.
 		if ( false === $handle ) {
-			return;
+			return false;
 		}
 		$long = false;
 		while ( false !== ( $piece = fgets( $handle, self::LINE_BYTES ) ) ) {
@@ -1126,18 +1134,20 @@ class Site_PHP_Compat {
 			$line( null );
 		}
 		fclose( $handle );
+
+		return true;
 	}
 
 	/**
-	 * Reads the `root` and `alias` lines of every regular file under config/nginx/. Sets COMPAT_SERVED: the one literal
-	 * root under /var/www when nothing else (another root, an alias into /var/www, a variable) makes it uncertain, else ''.
+	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's.
 	 *
 	 * @param object $site_data Site record.
 	 *
-	 * @return string The scan path hint: main.conf's first root, or the record's public directory.
+	 * @return array [ scan path hint (main.conf's first root, or the record's public directory), whether nginx was read for sure ]
 	 */
 	protected function read_nginx_roots( $site_data ) {
 		$roots     = [];
+		$params    = [];
 		$first     = null;
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
@@ -1148,25 +1158,42 @@ class Site_PHP_Compat {
 			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
 				continue;
 			}
-			self::each_line(
+			$read = self::nginx_file(
 				$file,
-				function ( $line ) use ( &$roots, &$sure, &$first, $main ) {
-					foreach ( self::nginx_paths( $line ) as list( $directive, $value ) ) {
-						$path   = null === $value ? null : self::container_path( $value );
-						$in_www = null !== $path && null !== self::www_rel( $path );
-						// A `.` or `..` segment can lead into /var/www from any path, and the scanner refuses a control character.
-						$odd = null === $path || false !== strpos( $path, '$' ) || preg_match( '#(?:^|/)\.\.?(?:/|$)#', $path );
-						if ( $odd || ( $in_www && ( 'alias' === $directive || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
-							$sure = false;
-						} elseif ( $in_www ) {
-							$roots[ $path ] = true;
-							$first          = $main && null === $first ? $path : $first;
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, $main ) {
+					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
+						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
+						if ( ! preg_match( '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/', $args[1] ) ) {
+							$params[] = self::container_path( $args[1] );
 						}
+						return;
+					}
+					// The Lua module reads these blocks itself, not as nginx directives.
+					$lua = '_by_lua_block' === substr( $name, -13 );
+					if ( $lua || ( ( 'root' === $name || 'alias' === $name ) && ( ! $plain || 1 !== count( $args ) ) ) ) {
+						$sure = false;
+						return;
+					}
+					if ( 'root' !== $name && 'alias' !== $name ) {
+						return;
+					}
+					$path   = self::container_path( $args[0] );
+					$in_www = null !== self::www_rel( $path );
+					// The scanner refuses a control character.
+					if ( self::odd_path( $path ) || ( $in_www && ( 'alias' === $name || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
+						$sure = false;
+					} elseif ( $in_www ) {
+						$roots[ $path ] = true;
+						$first          = $main && null === $first ? $path : $first;
 					}
 				}
 			);
+			$sure = $sure && $read;
 		}
-		$this->served = $sure && 1 === count( $roots ) ? (string) key( $roots ) : '';
+		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
+		foreach ( $params as $path ) {
+			$sure = $sure && null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) );
+		}
 
 		$db   = self::container_path( (string) $site_data->site_container_fs_path );
 		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
@@ -1174,63 +1201,158 @@ class Site_PHP_Compat {
 		if ( $hint !== $db ) {
 			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
 		}
-		if ( '' === $this->served ) {
-			EE::warning( "config/nginx/ of {$this->site} doesn't name one directory nginx serves, so old releases of the site are checked too." );
+		$sure         = $sure && null !== $served;
+		$this->served = $sure ? $served : $db;
+		if ( ! $sure ) {
+			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
 		}
 
-		return $hint;
+		return [ $hint, $sure ];
 	}
 
 	/**
-	 * @param string $line A line of an nginx file.
+	 * @param string $path Path from an nginx file.
 	 *
-	 * @return array[] [ directive, value ] for each root or alias on it; value null when it doesn't end on this line.
+	 * @return bool Whether it holds a variable, or a `.` or `..` segment that can lead into /var/www from any path.
 	 */
-	protected static function nginx_paths( $line ) {
-		$code = null === $line ? null : self::nginx_code( $line );
-		// Possessive, so a long run of blanks can't exhaust PCRE's backtracking.
-		$pattern = '/(?:^|[;{}])\s*(root|alias)(?:\s++([^;{}]*?)\s*(;)|\s*$|\s+[^;{}]*$)/';
-		if ( null === $code || false === preg_match_all( $pattern, $code, $all, PREG_SET_ORDER ) ) {
-			return [ [ 'root', null ] ];
+	protected static function odd_path( $path ) {
+		return false !== strpos( $path, '$' ) || preg_match( '#(?:^|/)\.\.?(?:/|$)#', $path );
+	}
+
+	/**
+	 * Calls $directive( name, args, plain ) for each directive and block of an nginx file, as nginx_directives() reads it.
+	 *
+	 * @param string   $path      File.
+	 * @param callable $directive Called per directive.
+	 *
+	 * @return bool Whether the whole file was read and nginx would accept its syntax.
+	 */
+	protected static function nginx_file( $path, callable $directive ) {
+		$state = [];
+		$ok    = true;
+		$read  = self::each_line(
+			$path,
+			function ( $line ) use ( &$state, &$ok, $directive ) {
+				$found = $ok && null !== $line ? self::nginx_directives( "$line\n", $state ) : null;
+				$ok    = null !== $found;
+				foreach ( (array) $found as list( $name, $args, $plain ) ) {
+					$directive( $name, $args, $plain );
+				}
+			}
+		);
+
+		return $read && $ok && null !== self::nginx_directives( null, $state );
+	}
+
+	/**
+	 * Tokenizes nginx config as ngx_conf_read_token() does, so quotes, escapes, `${}`, comments and multi-line values read alike.
+	 *
+	 * @param string|null $text  More of the file, or null at its end.
+	 * @param array       $state Carried from call to call; [] for a new file.
+	 *
+	 * @return array[]|null [ name, args, plain ] per statement ended by `;` or `{` (plain: name unquoted); null if nginx would refuse it.
+	 */
+	protected static function nginx_directives( $text, array &$state ) {
+		$state += [
+			'words'   => [],
+			'word'    => null,
+			'quote'   => '',
+			'plain'   => true,
+			'escape'  => false,
+			'var'     => false,
+			'space'   => false,
+			'comment' => false,
+		];
+		if ( null === $text ) {
+			return $state['words'] || null !== $state['word'] ? null : [];
 		}
+		// Locals: this loop runs once per byte of every file.
+		list( 'words' => $words, 'word' => $word, 'quote' => $quote, 'plain' => $plain ) = $state;
+		list( 'escape' => $escape, 'var' => $var, 'space' => $space, 'comment' => $comment ) = $state;
 		$found = [];
-		foreach ( $all as $m ) {
-			$found[] = [ $m[1], isset( $m[3] ) ? trim( $m[2], '"\'' ) : null ];
+		for ( $i = 0, $n = strlen( $text ); $i < $n; $i++ ) {
+			$c     = $text[ $i ];
+			$blank = ' ' === $c || "\t" === $c || "\n" === $c || "\r" === $c;
+			$end   = ';' === $c || '{' === $c;
+			if ( $comment ) {
+				$comment = "\n" !== $c;
+				continue;
+			}
+			if ( $escape ) {
+				$escape = false;
+				$word  .= $c;
+				continue;
+			}
+			if ( $space ) {
+				// After a closing quote only a blank, `;`, `{` or `)` may follow.
+				if ( ! $blank && ! $end && ')' !== $c ) {
+					return null;
+				}
+				$space = false;
+			} elseif ( null === $word ) {
+				if ( $blank ) {
+					continue;
+				}
+				if ( ( $end && ! $words ) || ( '}' === $c && $words ) ) {
+					return null;
+				}
+				if ( '#' === $c ) {
+					$comment = true;
+				} elseif ( '"' === $c || "'" === $c ) {
+					$quote = $c;
+					$word  = '';
+				} elseif ( ! $end && '}' !== $c ) {
+					$word   = $c;
+					$escape = '\\' === $c;
+					$var    = '$' === $c;
+				}
+				if ( ! $end ) {
+					continue;
+				}
+			} else {
+				if ( '{' === $c && $var ) {
+					$word .= $c;
+					continue;
+				}
+				$var    = '$' === $c;
+				$escape = '\\' === $c;
+				if ( $escape || ( '' !== $quote ? $c !== $quote : ! $blank && ! $end ) ) {
+					$word .= $c;
+					continue;
+				}
+				$plain   = $plain && ( $words || ( '' === $quote && false === strpos( $word, '\\' ) ) );
+				$words[] = preg_replace_callback( '/\\\\(["\'\\\\tnr])/', [ __CLASS__, 'nginx_unescape' ], $word );
+				$word    = null;
+				$space   = '' !== $quote;
+				$quote   = '';
+				if ( $space || ! $end ) {
+					continue;
+				}
+			}
+			if ( $end ) {
+				$found[] = [ array_shift( $words ), $words, $plain ];
+				$words   = [];
+				$plain   = true;
+			}
 		}
+		$state = compact( 'words', 'word', 'quote', 'plain', 'escape', 'var', 'space', 'comment' );
 
 		return $found;
 	}
 
 	/**
-	 * As nginx reads a line: `#`, `"` and `'` are special only where a token starts, and a backslash escapes the next character.
+	 * @param string[] $m Match of a backslash and the character after it.
 	 *
-	 * @param string $line A line of an nginx file.
-	 *
-	 * @return string|null The line without its comment, or null when it ends inside a quote.
+	 * @return string What nginx makes of it.
 	 */
-	protected static function nginx_code( $line ) {
-		$start = true;
-		$quote = '';
-		for ( $i = 0, $n = strlen( $line ); $i < $n; $i++ ) {
-			$char = $line[ $i ];
-			// `${` doesn't end a token.
-			$brace = '{' === $char && ( 0 === $i || '$' !== $line[ $i - 1 ] );
-			if ( '\\' === $char ) {
-				++$i;
-				$start = false;
-			} elseif ( '' !== $quote ) {
-				$quote = $char === $quote ? '' : $quote;
-			} elseif ( $start && '#' === $char ) {
-				return substr( $line, 0, $i );
-			} elseif ( false !== strpos( " \t;", $char ) || $brace || ( $start && '}' === $char ) ) {
-				$start = true;
-			} else {
-				$quote = $start && false !== strpos( '"\'', $char ) ? $char : '';
-				$start = false;
-			}
-		}
+	protected static function nginx_unescape( array $m ) {
+		$map = [
+			't' => "\t",
+			'n' => "\n",
+			'r' => "\r",
+		];
 
-		return '' === $quote ? $line : null;
+		return isset( $map[ $m[1] ] ) ? $map[ $m[1] ] : $m[1];
 	}
 
 	/**
