@@ -161,7 +161,10 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
-	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => value, admin) and 'section' ([PATH=]/[HOST=] On). */
+	/** @var string[] listen_key() of each address config/nginx/ passes PHP requests to: fastcgi_pass and upstream servers. */
+	protected $fastcgi = [];
+
+	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => listen, value, admin) and 'section' ([PATH=]/[HOST=] On). */
 	protected $short_open_tag = [
 		'pools'   => [],
 		'section' => false,
@@ -1092,7 +1095,7 @@ class Site_PHP_Compat {
 							$pool    = $fpm ? $header[1] : $pool;
 							$special = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $header[1] );
 						}
-						// Every pool counts, even one that doesn't set short_open_tag.
+						// Every pool is listed, even one that doesn't set short_open_tag.
 						if ( $fpm && ! isset( $this->short_open_tag['pools'][ $pool ] ) ) {
 							$this->short_open_tag['pools'][ $pool ] = [];
 						}
@@ -1113,7 +1116,9 @@ class Site_PHP_Compat {
 	 */
 	protected function read_setting_line( $line, $pool, $special ) {
 		foreach ( self::php_settings( $line, null === $pool ? 'ini' : 'fpm' ) as list( $key, $value, $quoted, $admin ) ) {
-			if ( 'short_open_tag' !== $key ) {
+			if ( 'listen' === $key ) {
+				$this->short_open_tag['pools'][ $pool ]['listen'] = $value;
+			} elseif ( 'short_open_tag' !== $key ) {
 				$this->php_setting( $key, $value, $quoted );
 			} elseif ( null !== $pool ) {
 				$this->short_open_tag['pools'][ $pool ][ $admin ? 'admin' : 'value' ] = self::ini_on( $value );
@@ -1124,6 +1129,15 @@ class Site_PHP_Compat {
 				$this->short_open_tag['section'] = true;
 			}
 		}
+	}
+
+	/**
+	 * @param string $address An nginx fastcgi_pass or upstream server, or an FPM listen value.
+	 *
+	 * @return string Its port, or the socket path without `unix:`, so both sides compare.
+	 */
+	protected static function listen_key( $address ) {
+		return preg_match( '/(?:^|:)(\d+)$/', $address, $m ) ? $m[1] : preg_replace( '/^unix:/', '', $address );
 	}
 
 	/**
@@ -1141,18 +1155,32 @@ class Site_PHP_Compat {
 	 * @return bool[] [ short_open_tag as PHP-FPM ends up with it (EE's images have it off), whether it is an admin value ]
 	 */
 	protected function short_open_tag() {
-		$tags = $this->short_open_tag;
-		$base = $tags['cmd'] ?? $tags['ini'] ?? false;
-		$each = [];
-		foreach ( $tags['pools'] as $name => $pool ) {
-			if ( in_array( strtolower( $name ), [ '', 'global' ], true ) ) {
-				continue;
+		$tags  = $this->short_open_tag;
+		$base  = $tags['cmd'] ?? $tags['ini'] ?? false;
+		$pools = array_filter(
+			$tags['pools'],
+			function ( $name ) {
+				return ! in_array( strtolower( $name ), [ '', 'global' ], true );
+			},
+			ARRAY_FILTER_USE_KEY
+		);
+		$site  = array_filter(
+			$pools,
+			function ( $pool ) {
+				return in_array( self::listen_key( $pool['listen'] ?? '' ), $this->fastcgi, true );
 			}
+		);
+		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
+		if ( ! $site || preg_grep( '/\$/', $this->fastcgi ) ) {
+			$site = $pools;
+		}
+		$each = [];
+		foreach ( $site as $pool ) {
 			$each[] = isset( $pool['admin'] ) ? [ $pool['admin'], true ] : [ $pool['value'] ?? $base, false ];
 		}
 		$each = array_unique( $each ?: [ [ $base, false ] ], SORT_REGULAR );
 
-		// Pools that differ, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		// The site's pools differing, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
 		return 1 === count( $each ) && ! $tags['section'] ? reset( $each ) : [ true, true ];
 	}
 
@@ -1247,6 +1275,8 @@ class Site_PHP_Compat {
 	 * @return array [ scan path hint (main.conf's first root, or the record's public directory), whether nginx was read for sure ]
 	 */
 	protected function read_nginx_roots( $site_data ) {
+		$this->fastcgi = [];
+
 		$roots     = [];
 		$params    = [];
 		$first     = null;
@@ -1265,6 +1295,10 @@ class Site_PHP_Compat {
 				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, $main ) {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
+					}
+					// A `server` with an argument is an upstream's; `server {` has none.
+					if ( ( 'fastcgi_pass' === $name || 'server' === $name ) && isset( $args[0] ) ) {
+						$this->fastcgi[] = self::listen_key( $args[0] );
 					}
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
@@ -1946,7 +1980,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Every assignment of the settings that load or change code, short_open_tag, FPM's include= and security.limit_extensions.
+	 * Every assignment of the settings that load or change code, short_open_tag, and FPM's include=, listen and security.limit_extensions.
 	 *
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
@@ -1959,7 +1993,7 @@ class Site_PHP_Compat {
 		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding|short_open_tag)';
 		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`).
 		$section = '(?:\[[^\]\n]*\][ \t]*)*';
-		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|security\.limit_extensions))';
+		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|listen|security\.limit_extensions))';
 		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : '()' . $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
 		$out     = [];
 		preg_match_all( $pattern, $text, $all, PREG_SET_ORDER );
