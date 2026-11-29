@@ -776,10 +776,14 @@ class Site_PHP_Compat {
 		}
 		$this->php_image     = isset( $info['Config']['Image'] ) ? (string) $info['Config']['Image'] : '';
 		$this->container_php = preg_match( '#^easyengine/php(\d+\.\d+):#', $this->php_image, $m ) ? $m[1] : null;
-		$this->command_settings( $info['Config'], isset( $info['Image'] ) ? (string) $info['Image'] : '' );
-		if ( ! empty( $info['HostConfig']['GroupAdd'] ) ) {
-			// PHP may then read files the scanner's uid 33 can't, which the scanner skips without an entry.
-			$this->ee_entries[] = [ 'php container groups', 'the php container\'s user has extra groups, so PHP may read files this check can\'t' ];
+		$image = $this->image_config( isset( $info['Image'] ) ? (string) $info['Image'] : '' );
+		$this->command_settings( $info['Config'], $image );
+		$user       = isset( $info['Config']['User'] ) ? (string) $info['Config']['User'] : '';
+		$other_user = null !== $image && (string) ( $image['User'] ?? '' ) !== $user;
+		// PHP may then read files the scanner's uid 33 can't, which the scanner skips without an entry.
+		if ( $other_user || ! empty( $info['HostConfig']['GroupAdd'] ) ) {
+			$why                = 'the php container\'s user or groups differ from its image\'s, so PHP may read files this check can\'t';
+			$this->ee_entries[] = [ 'php container groups', $why ];
 		}
 		foreach ( $info['Mounts'] as $mount ) {
 			$dst = isset( $mount['Destination'] ) ? rtrim( (string) $mount['Destination'], '/' ) : '';
@@ -933,8 +937,8 @@ class Site_PHP_Compat {
 	 * Settings on the php container's command line, a command other than its image's, or an ini path in its environment,
 	 * which this check can't follow.
 	 *
-	 * @param array  $config docker inspect Config.
-	 * @param string $image  ID of the container's image.
+	 * @param array      $config docker inspect Config.
+	 * @param array|null $image  image_config() of the container's image.
 	 */
 	protected function command_settings( array $config, $image ) {
 		$config += [
@@ -946,7 +950,9 @@ class Site_PHP_Compat {
 		// Also inside one argument, as in `bash -lc "php-fpm -d …"`.
 		if ( preg_grep( '/(?:^|\s)(?:-[dcy]|--define|--php-ini|--fpm-config)/', array_map( 'strval', $args ) ) ) {
 			$this->settings[] = 'PHP settings on the php container\'s command line';
-		} elseif ( $args !== $this->image_command( $image ) ) {
+		} elseif ( null === $image ) {
+			$this->settings[] = 'the php container\'s image couldn\'t be read, so its command and user can\'t be compared';
+		} elseif ( array_merge( (array) ( $image['Entrypoint'] ?? [] ), (array) ( $image['Cmd'] ?? [] ) ) !== $args ) {
 			// A wrapper script can set anything before PHP starts.
 			$this->settings[] = 'a command or entrypoint other than its image\'s on the php container';
 		}
@@ -961,16 +967,13 @@ class Site_PHP_Compat {
 	/**
 	 * @param string $image Image ID.
 	 *
-	 * @return string[]|null Its entrypoint and command, or null when they can't be read.
+	 * @return array|null Its docker image inspect Config, or null when it can't be read.
 	 */
-	protected function image_command( $image ) {
+	protected function image_config( $image ) {
 		$run    = $this->docker( [ 'docker', 'image', 'inspect', '--format', '{{json .Config}}', $image ], 60 );
 		$config = 0 === $run['code'] ? json_decode( trim( $run['stdout'] ), true ) : null;
-		if ( ! is_array( $config ) ) {
-			return null;
-		}
 
-		return array_merge( (array) ( $config['Entrypoint'] ?? [] ), (array) ( $config['Cmd'] ?? [] ) );
+		return is_array( $config ) ? $config : null;
 	}
 
 	/**
