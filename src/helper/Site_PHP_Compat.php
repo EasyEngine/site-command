@@ -1218,6 +1218,8 @@ class Site_PHP_Compat {
 	 * @param string $text The fastcgi_param's value.
 	 */
 	protected function read_php_value( $text ) {
+		// PHP's ini scanner ends a line at a bare \r too.
+		$text = str_replace( [ "\r\n", "\r" ], "\n", $text );
 		// A variable where a key can stand may hold any setting.
 		if ( preg_match( '/^[^=\n]*\$/m', $text ) ) {
 			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
