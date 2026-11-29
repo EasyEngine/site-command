@@ -1184,6 +1184,28 @@ class Site_PHP_Compat {
 	}
 
 	/**
+	 * nginx's PHP_VALUE and PHP_ADMIN_VALUE are ini text PHP-FPM applies per request: one more ini source, which only adds.
+	 *
+	 * @param string $text The fastcgi_param's value.
+	 */
+	protected function read_php_value( $text ) {
+		// A variable where a key can stand may hold any setting.
+		if ( preg_match( '/^[^=\n]*\$/m', $text ) ) {
+			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
+			$this->short_open_tag['section'] = true;
+			$this->include_paths[]           = '$';
+		}
+		foreach ( self::php_settings( $text, 'ini' ) as list( $key, $value, $quoted ) ) {
+			if ( 'short_open_tag' !== $key ) {
+				$this->php_setting( $key, $value, $quoted );
+			} elseif ( false !== strpos( $value, '$' ) || self::ini_on( $value ) ) {
+				// Only On counts: it holds just for the requests nginx sends it with, and on checks a superset.
+				$this->short_open_tag['section'] = true;
+			}
+		}
+	}
+
+	/**
 	 * @param string $address An nginx fastcgi_pass or upstream server, or an FPM listen value.
 	 *
 	 * @return string Its port, or the socket path without `unix:`, so both sides compare.
@@ -1361,6 +1383,9 @@ class Site_PHP_Compat {
 					// A `server` with an argument is an upstream's; `server {` has none.
 					if ( ( 'fastcgi_pass' === $name || 'server' === $name ) && isset( $args[0] ) ) {
 						$this->fastcgi[] = self::listen_key( $args[0] );
+					}
+					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'PHP_VALUE', 'PHP_ADMIN_VALUE' ], true ) ) {
+						$this->read_php_value( $args[1] );
 					}
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
