@@ -247,8 +247,8 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should not contain "nginx serves"
     And STDERR should not contain "Couldn't read config/nginx/"
-    # A root nginx fills in at run time: the record's public directory is used, with a warning.
-    When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    # A root nginx fills in at run time below current: the record's public directory is used, with a warning.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/current/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
@@ -258,6 +258,11 @@ Feature: Check the PHP compatibility of a site's code
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    # A variable above current may lead nginx into any release too.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
     And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
