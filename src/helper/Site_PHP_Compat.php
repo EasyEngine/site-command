@@ -3540,7 +3540,10 @@ class Site_PHP_Compat {
 				@unlink( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
 			}
 			$this->own_request = null;
-			$this->remove_site_temp( $parent );
+			// /out is the scanner's until it is gone, and the lock holder's while it runs.
+			if ( $locked && ! is_string( $stopped ) ) {
+				$this->remove_site_temp( $parent );
+			}
 		}
 
 		return null;
