@@ -125,13 +125,13 @@ class Site_PHP_Compat {
 	/** EE's own config/nginx/custom/admin-tools.conf (site-type-wp templates/config/nginx/admin-tools.conf.mustache). */
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
-	// The extensions the scanner reads as code (compat-scanner CODE_EXTENSIONS), for mounts and FPM's limit_extensions.
 	/** nginx's own root variables at the start of a path: they keep PHP under the root. */
 	const NGINX_ROOT_VARS = '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/';
 
 	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
 	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
 
+	// The extensions the scanner reads as code (compat-scanner CODE_EXTENSIONS), for mounts and FPM's limit_extensions.
 	const CODE_EXTENSIONS = [ 'php', 'inc', 'phtml', 'module', 'install', 'theme', 'engine', 'php5', 'php7' ];
 
 	// Longest config line read whole; a longer one counts as unreadable, so memory stays bounded whatever the file.
