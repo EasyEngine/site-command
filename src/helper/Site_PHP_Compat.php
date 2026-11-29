@@ -242,7 +242,7 @@ class Site_PHP_Compat {
 	/** @var string|null Cancel request file a scan watches once it holds the site lock. */
 	protected $cancel_marker;
 
-	/** @var string[]|null The cancel request this run wrote, and the site directory, while a check may still take it. */
+	/** @var array|null The cancel request this run wrote, the site directory and its token (null for a delete), while a check may still take it. */
 	protected $own_request;
 
 	/** @var string|null This run's directory mounted at /out, while it exists. */
@@ -1929,7 +1929,7 @@ class Site_PHP_Compat {
 		if ( ! $written ) {
 			return $this->doc( 'tool_error', 'could not write the cancel request' );
 		}
-		$this->own_request                 = [ $marker, $site_dir ];
+		$this->own_request                 = [ $marker, $site_dir, $token ];
 		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, true );
 		if ( ! $locked ) {
 			// The request stays: the check still reports cancelled when it gets to it.
@@ -1938,7 +1938,7 @@ class Site_PHP_Compat {
 		// A check that stopped for the request added it to .taken, even before this run tried the lock.
 		$took  = (string) @file_get_contents( "$marker.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
 		$taken = 1 === preg_match( "/^$token$/m", $took );
-		@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		self::drop_token( $marker, $token );
 		if ( is_string( $stopped ) ) {
 			return $this->doc( 'tool_error', $stopped );
 		}
@@ -2051,6 +2051,28 @@ class Site_PHP_Compat {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Remove this run's token from the cancel request, so a token another --cancel wrote since stays for the next check.
+	 *
+	 * @param string      $marker cancel_path().
+	 * @param string|null $token  This run's token; null (a delete) removes the whole request.
+	 */
+	protected static function drop_token( $marker, $token ) {
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker, $token ) {
+				$tokens = (string) @file_get_contents( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually taken.
+				$rest   = null === $token ? '' : str_replace( "$token\n", '', $tokens );
+				// An empty file is a request too, so none is left behind.
+				if ( '' === $rest ) {
+					@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				} elseif ( $rest !== $tokens ) {
+					@file_put_contents( $marker, $rest ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				}
+			}
+		);
 	}
 
 	/**
@@ -4079,7 +4101,7 @@ class Site_PHP_Compat {
 		$marker  = $checked && null !== $this->temp_parent() ? $this->cancel_path( $parent ) : null;
 		if ( null !== $marker ) {
 			@touch( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- the container is removed anyway.
-			$this->own_request = [ $marker, $site_dir ];
+			$this->own_request = [ $marker, $site_dir, null ];
 		}
 		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, $checked );
 		// The scanner reads the code read-only, so a delete under it harms nothing.
@@ -4102,9 +4124,14 @@ class Site_PHP_Compat {
 			$files   = [ $request, "$request.taken", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
 			// Names site-command v3.11.0 used.
 			array_push( $files, "$parent/.cancel-{$this->site}", "$parent/.cancel-{$this->site}.lock", "$parent/.estimate-{$this->site}.lock" );
-			foreach ( $files as $file ) {
-				@unlink( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
-			}
+			self::with_request_lock(
+				$request,
+				function () use ( $files ) {
+					foreach ( $files as $file ) {
+						@unlink( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+					}
+				}
+			);
 			$this->own_request = null;
 			// /out is the scanner's until it is gone, and the lock holder's while it runs.
 			if ( $locked && ! is_string( $stopped ) ) {
@@ -4153,10 +4180,10 @@ class Site_PHP_Compat {
 		}
 		// A --cancel or delete that ended early: with no check left to take its request, the next check would read it.
 		if ( null !== $this->own_request ) {
-			list( $marker, $site_dir ) = $this->own_request;
-			$this->own_request         = null;
+			list( $marker, $site_dir, $token ) = $this->own_request;
+			$this->own_request                 = null;
 			if ( null !== $this->lock || $this->lock_site( $site_dir ) ) {
-				@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually gone already.
+				self::drop_token( $marker, $token );
 			}
 		}
 		// Still holding the lock, so a waiting --cancel gets the answer this run prints; an ok result stands and leaves the request.
