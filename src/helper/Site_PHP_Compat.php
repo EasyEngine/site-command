@@ -1361,7 +1361,9 @@ class Site_PHP_Compat {
 					return null;
 				}
 				$space = false;
-			} elseif ( null === $word ) {
+			}
+			// After a closing quote $word is null, so a `)` there starts a word, as in nginx.
+			if ( null === $word ) {
 				if ( $blank ) {
 					continue;
 				}
