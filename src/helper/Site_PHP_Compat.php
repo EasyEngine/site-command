@@ -827,6 +827,7 @@ class Site_PHP_Compat {
 			$why                = 'the php container\'s user or groups differ from its image\'s, so PHP may read files this check can\'t';
 			$this->ee_entries[] = [ 'php container groups', $why ];
 		}
+		$own_ini = false;
 		foreach ( $info['Mounts'] as $mount ) {
 			$dst = isset( $mount['Destination'] ) ? rtrim( (string) $mount['Destination'], '/' ) : '';
 			$src = isset( $mount['Source'] ) ? (string) $mount['Source'] : '';
@@ -839,9 +840,14 @@ class Site_PHP_Compat {
 			}
 			if ( '/usr/local/etc' === $dst || 0 === strpos( $dst, '/usr/local/etc/' ) ) {
 				$config[ $dst ] = $src;
+				$own_ini        = $own_ini || in_array( $dst, [ '/usr/local/etc', '/usr/local/etc/php', '/usr/local/etc/php/php.ini' ], true );
 				continue;
 			}
 			$this->classify_mount( $mount, $dst, $src, $site_data->site_fs_path, $code );
+		}
+		if ( ! $own_ini ) {
+			// The image's own php.ini applies, and EE's turn short tags off.
+			$this->short_open_tag['ini'] = false;
 		}
 
 		return self::php_config_files( $config );
@@ -1226,11 +1232,15 @@ class Site_PHP_Compat {
 	/**
 	 * FPM applies a pool's php_admin_* after its php_value/php_flag, and only an admin value keeps a .user.ini from changing it.
 	 *
-	 * @return bool[] [ short_open_tag as PHP-FPM ends up with it (EE's images have it off), whether it is an admin value ]
+	 * @return bool[] [ short_open_tag as PHP-FPM ends up with it, whether it is an admin value ], or on and locked when PHP CLI has it on
 	 */
 	protected function short_open_tag() {
-		$tags  = $this->short_open_tag;
-		$base  = $tags['cmd'] ?? ( array_key_exists( 'ini', $tags ) ? $tags['ini'] : false );
+		$tags = $this->short_open_tag;
+		// PHP CLI (wp-cli, cron) reads the ini files but no pool and no .user.ini; with no value there PHP's own default is on.
+		if ( false !== ( $tags['ini'] ?? true ) ) {
+			return [ true, true ];
+		}
+		$base  = $tags['cmd'] ?? false;
 		$pools = array_filter(
 			$tags['pools'],
 			function ( $name ) {
@@ -2244,7 +2254,10 @@ class Site_PHP_Compat {
 			} else {
 				$value = trim( preg_replace( '/[ \t]*;.*$/', '', $value ) );
 			}
-			$out[] = [ strtolower( '' !== $m[2] ? $m[2] : $m[3] ), $value, $quoted, '' !== $m[1] ];
+			// PHP's setting names are case-sensitive: it ignores `Short_Open_Tag`.
+			if ( strtolower( $m[2] ) === $m[2] ) {
+				$out[] = [ strtolower( '' !== $m[2] ? $m[2] : $m[3] ), $value, $quoted, '' !== $m[1] ];
+			}
 		}
 
 		return $out;
