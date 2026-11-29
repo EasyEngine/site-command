@@ -1095,10 +1095,6 @@ class Site_PHP_Compat {
 							$pool    = $fpm ? $header[1] : $pool;
 							$special = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $header[1] );
 						}
-						// Every pool is listed, even one that doesn't set short_open_tag.
-						if ( $fpm && ! isset( $this->short_open_tag['pools'][ $pool ] ) ) {
-							$this->short_open_tag['pools'][ $pool ] = [];
-						}
 						$this->read_setting_line( $part, $fpm ? $pool : null, $special );
 					}
 				}
