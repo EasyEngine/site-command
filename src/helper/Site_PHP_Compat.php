@@ -167,8 +167,11 @@ class Site_PHP_Compat {
 	/** @var string[] PHP settings and options whose effect the scan can't follow. */
 	protected $settings = [];
 
-	/** @var bool Whether an include_path of the site's PHP config leads into a releases/ folder. */
-	protected $release_include = false;
+	/** @var string[] include_path entries of the site's PHP config. */
+	protected $include_paths = [];
+
+	/** @var string|null Real path of the site's app/, for paths beside its releases; null when not known. */
+	protected $code;
 
 	/** @var string The FPM pool the next line of an FPM file is in: FPM keeps the last [pool] header across the files it includes. */
 	protected $fpm_pool = '';
@@ -754,8 +757,9 @@ class Site_PHP_Compat {
 		if ( is_string( $config ) ) {
 			return $config;
 		}
-		// First: an include_path into a release decides what read_nginx_roots() sends.
+		// First: an include_path outside the live release decides what read_nginx_roots() sends.
 		$this->read_php_settings( $config );
+		$this->code = $code;
 		list( $hint, $sure ) = $this->read_nginx_roots( $site_data );
 		$rel                 = (string) self::www_rel( $hint );
 		$this->scan_path     = $hint;
@@ -1087,10 +1091,10 @@ class Site_PHP_Compat {
 	 * @param string[] $files php_config_files().
 	 */
 	protected function read_php_settings( array $files ) {
-		$this->require         = [];
-		$this->release_include = false;
-		$this->fpm_pool        = '';
-		$this->pool_files      = array_filter(
+		$this->require       = [];
+		$this->include_paths = [];
+		$this->fpm_pool      = '';
+		$this->pool_files    = array_filter(
 			$files,
 			function ( $path ) {
 				return 0 === strpos( $path, '/usr/local/etc/php-fpm.d/' );
@@ -1256,8 +1260,8 @@ class Site_PHP_Compat {
 				}
 				return;
 			case 'include_path':
-				// A bare include through it reaches the php image's own files or what the scan reads anyway, unless that is an old release.
-				$this->release_include = $this->release_include || self::into_releases( $value );
+				// Judged in read_nginx_roots(), once the path sent is known.
+				$this->include_paths = array_merge( $this->include_paths, explode( ':', $value ) );
 				return;
 			case 'include':
 				$changed = ! in_array( $value, self::FPM_INCLUDES, true );
@@ -1320,8 +1324,8 @@ class Site_PHP_Compat {
 
 	/**
 	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
-	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder, or an
-	 * unsure read has a root or PHP script path outside the record's `current` link.
+	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder, or a
+	 * root, PHP script path or include_path can lead PHP out of the `current` link of the path sent.
 	 *
 	 * @param object $site_data Site record.
 	 *
@@ -1333,8 +1337,8 @@ class Site_PHP_Compat {
 		$roots     = [];
 		$params    = [];
 		$first     = null;
-		$releases  = $this->release_include;
-		$prefixes  = [];
+		$releases  = false;
+		$paths     = [];
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
 		$sure      = ! $outside;
@@ -1346,13 +1350,13 @@ class Site_PHP_Compat {
 			}
 			$read = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$prefixes, $main ) {
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main ) {
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					$prefix = self::path_prefix( $name, $args );
-					if ( null !== $prefix ) {
-						$prefixes[] = $prefix;
+					$path = self::path_of( $name, $args );
+					if ( null !== $path ) {
+						$paths[] = [ $path, self::live_prefix( $path ) ];
 					}
 					// A `server` with an argument is an upstream's; `server {` has none.
 					if ( ( 'fastcgi_pass' === $name || 'server' === $name ) && isset( $args[0] ) ) {
@@ -1400,19 +1404,18 @@ class Site_PHP_Compat {
 			// An unsure read may have missed where nginx passes PHP: then every pool counts.
 			$this->fastcgi = [];
 		}
-		// Unsure, a root or a variable outside the record's `current` link can lead nginx into any release, through another link too.
-		$live = preg_match( '#^(.*?/current)(?:/|$)#', $db, $m ) ? $m[1] : null;
-		foreach ( $prefixes as $prefix ) {
-			$releases = $releases || ( ! $sure && null !== $live && 0 !== strpos( $prefix, "$live/" ) );
+		foreach ( $this->include_paths as $entry ) {
+			$releases = $releases || self::into_releases( $entry );
+			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
 		}
-		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
-		$none         = $releases || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
 		$this->served = $sure ? $served : $db;
+		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
+		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
 		if ( $none ) {
 			$this->served = '';
 			$why          = "Couldn't read config/nginx/ of {$this->site} for sure";
 			if ( $sure ) {
-				$why = "The nginx or PHP config of {$this->site} names a path in a releases/ folder";
+				$why = "The nginx or PHP config of {$this->site} has a path that can lead into another release";
 			}
 			EE::warning( "$why, so every release is checked." );
 		} elseif ( ! $sure ) {
@@ -1428,31 +1431,100 @@ class Site_PHP_Compat {
 	 * @param string   $name An nginx directive.
 	 * @param string[] $args Its arguments.
 	 *
-	 * @return string|null For a root, alias or PHP script path under /var/www: the path with a trailing `/`, or the literal
-	 *                     part before its first variable; null for any other.
+	 * @return string|null The container path of a root, alias or PHP script path that doesn't start with nginx's root variables.
 	 */
-	protected static function path_prefix( $name, array $args ) {
+	protected static function path_of( $name, array $args ) {
 		$script = 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true );
 		$value  = $script ? $args[1] : null;
 		if ( ( 'root' === $name || 'alias' === $name ) && isset( $args[0] ) ) {
 			$value = $args[0];
 		}
-		if ( null === $value || preg_match( self::NGINX_ROOT_VARS, $value ) ) {
-			return null;
-		}
-		$path = self::container_path( $value );
-		if ( false === strpos( $path, '$' ) && null === self::www_rel( $path ) ) {
-			// Outside /var/www nginx serves no site code (an error page's root).
-			return null;
-		}
-		if ( false === strpos( $path, '$' ) ) {
-			// A `..` may climb out of `current`.
+
+		return null === $value || preg_match( self::NGINX_ROOT_VARS, $value ) ? null : self::container_path( $value );
+	}
+
+	/**
+	 * @param string $path A container path, maybe with variables.
+	 *
+	 * @return string|null The path with a trailing `/`, or its literal part before the first variable; '' when a `.` or `..`
+	 *                     segment or a leading variable can take it anywhere; null outside /var/www, where no site code is.
+	 */
+	protected static function live_prefix( $path ) {
+		$literal = strstr( $path, '$', true );
+		if ( false === $literal ) {
+			if ( null === self::www_rel( $path ) ) {
+				return null;
+			}
+
 			return self::odd_path( $path ) ? '' : "$path/";
+		}
+		if ( '' === $literal || self::odd_path( $literal ) || 0 === strpos( '/var/www/', $literal ) ) {
+			return '';
+		}
+		if ( 0 !== strpos( $literal, '/var/www/' ) ) {
+			return null;
 		}
 		// nginx's URI variables start with `/`, so they can't lengthen the last directory name.
 		$slash = preg_match( '#^[^$]*[^/$]\$\{?(?:fastcgi_script_name|uri|document_uri)(?!\w)#', $path ) ? '/' : '';
 
-		return strstr( $path, '$', true ) . $slash;
+		return $literal . $slash;
+	}
+
+	/**
+	 * @param string $entry One include_path entry.
+	 *
+	 * @return string|null As live_prefix(); a relative entry counts only with a variable or a `..`, which can leave the release.
+	 */
+	protected static function include_prefix( $entry ) {
+		$entry = trim( $entry );
+		if ( '' === $entry || '/' !== $entry[0] ) {
+			return preg_match( '#\$|(?:^|/)\.\.(?:/|$)#', $entry ) ? '' : null;
+		}
+
+		return self::live_prefix( self::container_path( $entry ) );
+	}
+
+	/**
+	 * @param array[] $paths [ path, live_prefix() ] of each root, script path and include_path entry.
+	 * @param string  $sent  The path to send as COMPAT_SERVED.
+	 *
+	 * @return bool Whether one of them can lead PHP out of the `current` link of $sent, into any release through another link too.
+	 */
+	protected function leaves_live( array $paths, $sent ) {
+		if ( ! preg_match( '#^(.*?/current)(?:/|$)#', $sent, $m ) ) {
+			return false;
+		}
+		foreach ( $paths as list( $path, $prefix ) ) {
+			if ( null !== $prefix && 0 !== strpos( $prefix, "$m[1]/" ) && ! $this->beside_releases( $path, $prefix, $m[1] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * A plain path outside `current` that exists and leads neither into nor above the folder `current` links into, such as
+	 * Deployer's shared/, reaches no release; anything else may.
+	 *
+	 * @param string $path   A root, script path or include_path entry.
+	 * @param string $prefix Its live_prefix().
+	 * @param string $live   The path sent up to its `current`.
+	 *
+	 * @return bool
+	 */
+	protected function beside_releases( $path, $prefix, $live ) {
+		if ( null === $this->code || '' === $prefix || false !== strpos( $path, '$' ) ) {
+			return false;
+		}
+		$real    = self::resolve_in( $this->code, (string) self::www_rel( rtrim( $prefix, '/' ) ) );
+		$release = self::resolve_in( $this->code, (string) self::www_rel( $live ) );
+		if ( null === $real || null === $release ) {
+			return false;
+		}
+		$releases = dirname( $release );
+
+		return 0 !== strpos( "$real/", "$releases/" ) && 0 !== strpos( "$releases/", "$real/" );
 	}
 
 	/**
