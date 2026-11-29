@@ -1468,9 +1468,8 @@ class Site_PHP_Compat {
 
 	/**
 	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
-	 * or none when the record isn't a served root, config/nginx/ or an include_path names a path in a releases/ folder,
-	 * config/nginx/ includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the `current`
-	 * link of the path sent.
+	 * or none when the record isn't a served root, config/nginx/ or an include_path names a releases/ folder, config/nginx/
+	 * includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the path sent's `current`.
 	 *
 	 * @param object $site_data Site record.
 	 *
