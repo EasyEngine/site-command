@@ -182,7 +182,10 @@ class Site_PHP_Compat {
 	/** @var string[] listen_key() of each address config/nginx/ passes PHP requests to: fastcgi_pass and upstream servers. */
 	protected $fastcgi = [];
 
-	/** @var array short_open_tag by where PHP takes it from: ini, cmd (-d), 'pools' (name => listen, value, admin) and 'section' ([PATH=]/[HOST=] On); null when it is `${VAR}`. */
+	/**
+	 * @var array short_open_tag by where PHP takes it from: ini (PHP CLI's ini files), fpm (FPM's), cmd (-d), 'pools' (name => listen,
+	 *            value, admin) and 'section' ([PATH=]/[HOST=] On); null when it is `${VAR}`.
+	 */
 	protected $short_open_tag = [
 		'pools'   => [],
 		'section' => false,
@@ -848,6 +851,7 @@ class Site_PHP_Compat {
 		if ( ! $own_ini ) {
 			// The image's own php.ini applies, and EE's turn short tags off.
 			$this->short_open_tag['ini'] = false;
+			$this->short_open_tag['fpm'] = false;
 		}
 
 		return self::php_config_files( $config );
@@ -1107,8 +1111,20 @@ class Site_PHP_Compat {
 			},
 			ARRAY_FILTER_USE_KEY
 		);
+		$fcgi = is_file( $files['/usr/local/etc/php/php-fpm-fcgi.ini'] ?? '' );
+		if ( $fcgi ) {
+			unset( $this->short_open_tag['fpm'] );
+		}
 		foreach ( array_diff_key( $files, $this->pool_files ) as $path => $file ) {
-			$this->read_config_file( $path, $file );
+			// FPM reads php-fpm-fcgi.ini instead of php.ini when it exists, PHP CLI php.ini either way.
+			// Settings other than short_open_tag count from both: both run the site's code.
+			$chains = [ 'ini', 'fpm' ];
+			if ( '/usr/local/etc/php/php.ini' === $path && $fcgi ) {
+				$chains = [ 'ini' ];
+			} elseif ( '/usr/local/etc/php/php-fpm-fcgi.ini' === $path ) {
+				$chains = [ 'fpm' ];
+			}
+			$this->read_config_file( $path, $file, $chains );
 		}
 		// Those no stock include line read (none, or a changed include, which is reported) come last.
 		$this->read_pool_files();
@@ -1126,10 +1142,11 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string $path Container path of an ini or FPM file.
-	 * @param string $file Its host path.
+	 * @param string   $path   Container path of an ini or FPM file.
+	 * @param string   $file   Its host path.
+	 * @param string[] $chains Whose ini chain an ini file is in: 'ini' (PHP CLI), 'fpm', or both.
 	 */
-	protected function read_config_file( $path, $file ) {
+	protected function read_config_file( $path, $file, array $chains = [ 'ini', 'fpm' ] ) {
 		// A link made inside the container (to a container path) doesn't lead to the same file here.
 		if ( is_link( $file ) && ! file_exists( $file ) ) {
 			$this->settings[] = 'a linked PHP config file this check can\'t follow';
@@ -1140,7 +1157,7 @@ class Site_PHP_Compat {
 		$special = false;
 		$read    = self::each_line(
 			$file,
-			function ( $line ) use ( $fpm, &$special ) {
+			function ( $line ) use ( $fpm, &$special, $chains ) {
 				if ( null === $line ) {
 					$this->settings[] = 'a line too long to read in the PHP config';
 					return;
@@ -1152,7 +1169,7 @@ class Site_PHP_Compat {
 						$this->fpm_pool = $fpm ? $name : $this->fpm_pool;
 						$special        = $special || ! $fpm && preg_match( '/^(?:path|host)/i', $name );
 					}
-					$this->read_setting_line( $part, $fpm ? $this->fpm_pool : null, $special );
+					$this->read_setting_line( $part, $fpm ? $this->fpm_pool : null, $special, $chains );
 				}
 			}
 		);
@@ -1165,8 +1182,9 @@ class Site_PHP_Compat {
 	 * @param string      $line    One line of an ini or FPM file.
 	 * @param string|null $pool    The FPM pool it is in, or null in an ini file.
 	 * @param bool        $special Whether it is in an ini [PATH=] or [HOST=] section.
+	 * @param string[]    $chains  As read_config_file().
 	 */
-	protected function read_setting_line( $line, $pool, $special ) {
+	protected function read_setting_line( $line, $pool, $special, array $chains ) {
 		foreach ( self::php_settings( $line, null === $pool ? 'ini' : 'fpm' ) as list( $key, $value, $quoted, $admin ) ) {
 			// PHP expands `${VAR}` from an environment this check doesn't read.
 			$on   = false === strpos( $value, '${' ) ? self::ini_on( $value ) : null;
@@ -1181,7 +1199,9 @@ class Site_PHP_Compat {
 				// FPM keeps a pool's first value of a key, and its first admin value.
 				$this->short_open_tag['pools'][ $pool ][ $slot ] = $on;
 			} elseif ( null === $pool && ! $special ) {
-				$this->short_open_tag['ini'] = $on;
+				foreach ( $chains as $chain ) {
+					$this->short_open_tag[ $chain ] = $on;
+				}
 			} elseif ( null === $pool && false !== $on ) {
 				// Off in a section keeps the site-wide value, which checks a superset there.
 				$this->short_open_tag['section'] = true;
@@ -1240,7 +1260,8 @@ class Site_PHP_Compat {
 		if ( false !== ( $tags['ini'] ?? true ) ) {
 			return [ true, true ];
 		}
-		$base  = $tags['cmd'] ?? false;
+		// FPM's ini files with no value: PHP's own default, on.
+		$base  = $tags['cmd'] ?? ( array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true );
 		$pools = array_filter(
 			$tags['pools'],
 			function ( $name ) {
