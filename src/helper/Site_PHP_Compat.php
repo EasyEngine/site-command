@@ -1338,6 +1338,10 @@ class Site_PHP_Compat {
 		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
 		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
 		$sure = $sure && null !== $served;
+		if ( ! $sure ) {
+			// An unsure read may have missed where nginx passes PHP: then every pool counts.
+			$this->fastcgi = [];
+		}
 		// A release nginx serves by a literal path would be left out as old if the record's `current` were passed.
 		$none         = ! $sure && ( $releases || ! preg_match( self::ROOT_PATTERN, $db ) );
 		$this->served = $sure ? $served : $db;
