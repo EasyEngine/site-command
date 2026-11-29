@@ -1549,7 +1549,7 @@ class Site_PHP_Compat {
 	 * @return bool
 	 */
 	protected function beside_releases( $path, $prefix, $live ) {
-		if ( null === $this->code || '' === $prefix || false !== strpos( $path, '$' ) ) {
+		if ( null === $this->code || false !== strpos( $path, '$' ) ) {
 			return false;
 		}
 		$real    = self::resolve_in( $this->code, (string) self::www_rel( rtrim( $prefix, '/' ) ) );
