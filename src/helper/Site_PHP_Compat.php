@@ -1603,8 +1603,9 @@ class Site_PHP_Compat {
 		if ( $this->restore_running( $site_dir ) ) {
 			return $this->doc( 'tool_error', 'a restore of the site is running' );
 		}
-		// The request stops a check that is still before its container (pulling the image, reading the layout).
-		if ( ! @touch( $marker ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported as tool_error.
+		// Also stops a check still before its container; each --cancel adds its own token, so only those a check took say cancelled.
+		$token = bin2hex( random_bytes( 8 ) );
+		if ( ! @file_put_contents( $marker, "$token\n", FILE_APPEND ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- tool_error.
 			return $this->doc( 'tool_error', 'could not write the cancel request' );
 		}
 		$this->own_request                 = [ $marker, $site_dir ];
@@ -1613,9 +1614,9 @@ class Site_PHP_Compat {
 			// The request stays: the check still reports cancelled when it gets to it.
 			return $this->doc( 'tool_error', is_string( $stopped ) ? $stopped : 'the running check did not stop within ' . $this->cancel_wait() . ' s' );
 		}
-		// A check that stopped for the request removed it, even before this run tried the lock; one still there was taken by none.
-		clearstatcache( true, $marker );
-		$taken = ! file_exists( $marker );
+		// A check that stopped for the request moved it to .taken, even before this run tried the lock.
+		$took  = (string) @file_get_contents( "$marker.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+		$taken = 1 === preg_match( "/^$token$/m", $took );
 		@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
 		if ( is_string( $stopped ) ) {
 			return $this->doc( 'tool_error', $stopped );
@@ -1716,7 +1717,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * The run's result once cancelled; removing the request tells the waiting --cancel that this run stopped for it.
+	 * The run's result once cancelled; taking the request tells the waiting --cancel that this run stopped for it.
 	 *
 	 * @return array 'doc' and 'report'.
 	 */
@@ -1727,10 +1728,10 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Remove the cancel request this run stopped for: the waiting --cancel reads that as "stopped".
+	 * Move the cancel request this run stopped for to .taken: each waiting --cancel whose token is in it reads that as "stopped".
 	 */
 	protected function take_request() {
-		@unlink( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- another run may have taken it.
+		@rename( $this->cancel_marker, "{$this->cancel_marker}.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
 		$this->cancel_marker = null;
 	}
 
@@ -3713,7 +3714,8 @@ class Site_PHP_Compat {
 		$this->delete_lock = $this->lock;
 		$this->lock        = null;
 		if ( $checked && null !== $this->temp_parent() ) {
-			$files = [ "$parent/.cancel/{$this->site}", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
+			$request = "$parent/.cancel/{$this->site}";
+			$files   = [ $request, "$request.taken", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
 			// Names site-command v3.11.0 used.
 			array_push( $files, "$parent/.cancel-{$this->site}", "$parent/.cancel-{$this->site}.lock", "$parent/.estimate-{$this->site}.lock" );
 			foreach ( $files as $file ) {
