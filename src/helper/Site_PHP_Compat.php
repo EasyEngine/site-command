@@ -1064,7 +1064,7 @@ class Site_PHP_Compat {
 	 */
 	protected static function php_config_files( array $mounts ) {
 		$files = [];
-		foreach ( [ '/usr/local/etc/php/php.ini', '/usr/local/etc/php/php-fpm-fcgi.ini', '/usr/local/etc/php-fpm.conf' ] as $file ) {
+		foreach ( [ '/usr/local/etc/php/php.ini', '/usr/local/etc/php/php-cli.ini', '/usr/local/etc/php/php-fpm-fcgi.ini', '/usr/local/etc/php-fpm.conf' ] as $file ) {
 			$files[ $file ] = self::config_host_path( $mounts, $file );
 		}
 		$dirs = [
@@ -1120,18 +1120,26 @@ class Site_PHP_Compat {
 			},
 			ARRAY_FILTER_USE_KEY
 		);
-		$fcgi = is_file( $files['/usr/local/etc/php/php-fpm-fcgi.ini'] ?? '' );
-		if ( $fcgi ) {
-			unset( $this->short_open_tag['fpm'] );
-		}
+		// Each SAPI reads its own php-<sapi>.ini instead of php.ini when it exists.
+		$own = [
+			'ini' => '/usr/local/etc/php/php-cli.ini',
+			'fpm' => '/usr/local/etc/php/php-fpm-fcgi.ini',
+		];
+		$own = array_filter(
+			$own,
+			function ( $path ) use ( $files ) {
+				return is_file( $files[ $path ] ?? '' );
+			}
+		);
+		$this->short_open_tag = array_diff_key( $this->short_open_tag, $own );
 		foreach ( array_diff_key( $files, $this->pool_files ) as $path => $file ) {
-			// FPM reads php-fpm-fcgi.ini instead of php.ini when it exists, PHP CLI php.ini either way.
-			// Settings other than short_open_tag count from both: both run the site's code.
+			// Settings other than short_open_tag count from every file: CLI and FPM both run the site's code.
 			$chains = [ 'ini', 'fpm' ];
-			if ( '/usr/local/etc/php/php.ini' === $path && $fcgi ) {
-				$chains = [ 'ini' ];
-			} elseif ( '/usr/local/etc/php/php-fpm-fcgi.ini' === $path ) {
-				$chains = [ 'fpm' ];
+			$sapi   = array_search( $path, $own, true );
+			if ( false !== $sapi ) {
+				$chains = [ $sapi ];
+			} elseif ( '/usr/local/etc/php/php.ini' === $path ) {
+				$chains = array_diff( $chains, array_keys( $own ) );
 			}
 			$this->read_config_file( $path, $file, $chains );
 		}
