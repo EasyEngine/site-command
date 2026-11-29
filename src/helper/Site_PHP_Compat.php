@@ -2014,7 +2014,15 @@ class Site_PHP_Compat {
 		if ( false === $handle ) {
 			return false;
 		}
-		$restore = flock( $handle, LOCK_SH | LOCK_NB ) && ! flock( $handle, LOCK_EX | LOCK_NB );
+		// A restore holds its shared lock for minutes; another php-compat run's probe holds one for microseconds.
+		for ( $try = 1; $try <= 3; $try++ ) {
+			$restore = flock( $handle, LOCK_SH | LOCK_NB ) && ! flock( $handle, LOCK_EX | LOCK_NB );
+			flock( $handle, LOCK_UN );
+			if ( ! $restore || 3 === $try ) {
+				break;
+			}
+			usleep( 100000 );
+		}
 		fclose( $handle );
 
 		return $restore;
