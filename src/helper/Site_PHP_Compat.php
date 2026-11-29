@@ -1064,7 +1064,13 @@ class Site_PHP_Compat {
 	 */
 	protected static function php_config_files( array $mounts ) {
 		$files = [];
-		foreach ( [ '/usr/local/etc/php/php.ini', '/usr/local/etc/php/php-cli.ini', '/usr/local/etc/php/php-fpm-fcgi.ini', '/usr/local/etc/php-fpm.conf' ] as $file ) {
+		$top   = [
+			'/usr/local/etc/php/php.ini',
+			'/usr/local/etc/php/php-cli.ini',
+			'/usr/local/etc/php/php-fpm-fcgi.ini',
+			'/usr/local/etc/php-fpm.conf',
+		];
+		foreach ( $top as $file ) {
 			$files[ $file ] = self::config_host_path( $mounts, $file );
 		}
 		$dirs = [
