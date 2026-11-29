@@ -1191,7 +1191,8 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's.
+	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
+	 * or none when the record isn't a served root or config/nginx/ names a path in a releases/ folder.
 	 *
 	 * @param object $site_data Site record.
 	 *
@@ -1201,6 +1202,7 @@ class Site_PHP_Compat {
 		$roots     = [];
 		$params    = [];
 		$first     = null;
+		$releases  = false;
 		$dir       = $site_data->site_fs_path . '/config/nginx';
 		$files     = self::files_under( $dir, $outside );
 		$sure      = ! $outside;
@@ -1212,7 +1214,10 @@ class Site_PHP_Compat {
 			}
 			$read = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, $main ) {
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, $main ) {
+					foreach ( $args as $arg ) {
+						$releases = $releases || self::into_releases( $arg );
+					}
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
 						if ( ! preg_match( '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/', $args[1] ) ) {
@@ -1250,16 +1255,31 @@ class Site_PHP_Compat {
 		$db   = self::container_path( (string) $site_data->site_container_fs_path );
 		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
 		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
-		if ( $hint !== $db ) {
-			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
-		}
-		$sure         = $sure && null !== $served;
+		$sure = $sure && null !== $served;
+		// A release nginx serves by a literal path would be left out as old if the record's `current` were passed.
+		$none         = ! $sure && ( $releases || ! preg_match( self::ROOT_PATTERN, $db ) );
 		$this->served = $sure ? $served : $db;
-		if ( ! $sure ) {
+		if ( $none ) {
+			$this->served = '';
+			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so every release is checked." );
+		} elseif ( ! $sure ) {
 			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
+		} elseif ( $hint !== $db ) {
+			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
 		}
 
 		return [ $hint, $sure ];
+	}
+
+	/**
+	 * @param string $value Any argument of an nginx directive.
+	 *
+	 * @return bool Whether it names a literal path into a releases/ folder under /var/www anywhere, as in a Lua block's text.
+	 */
+	protected static function into_releases( $value ) {
+		$path = preg_replace( '#/(?:\.?/)+#', '/', $value );
+
+		return 1 === preg_match( '#/var/www/(?:[^/\s$]+/)*releases(?:/|$|[^\w.-])#m', $path );
 	}
 
 	/**

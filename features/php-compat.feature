@@ -225,11 +225,17 @@ Feature: Check the PHP compatibility of a site's code
     And STDERR should not contain "nginx serves"
     And STDERR should not contain "Couldn't read config/nginx/"
     # A root nginx fills in at run time: the record's public directory is used, with a warning.
-    When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
+    # Into a releases/ folder, nginx may serve an old release: none is left out.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
     Given the compat-scanner image is available
