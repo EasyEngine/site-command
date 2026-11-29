@@ -1722,11 +1722,12 @@ class Site_PHP_Compat {
 	 */
 	protected function stop_containers() {
 		$name   = $this->container_name();
-		$status = $this->container_status( $name );
+		$status = $this->container_status( $name, $id );
 		if ( 'unknown' === $status ) {
 			return "could not check the container $name";
 		}
-		if ( false !== $status && ! $this->container_gone( $name ) ) {
+		// By ID: the check seen here may end meanwhile, and a new one start under the same name.
+		if ( false !== $status && ! $this->container_gone( $id ) ) {
 			return "could not remove the container $name";
 		}
 		$running = 'running' === $status;
@@ -2104,14 +2105,18 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string $name Container name.
+	 * @param string      $name Container name or ID.
+	 * @param string|null $id   Set to its ID when it exists.
 	 *
 	 * @return string|false running, exited, unknown (docker failed or timed out), or false when there is none.
 	 */
-	protected function container_status( $name ) {
-		$run = $this->docker( [ 'docker', 'inspect', '--format', '{{.State.Running}}', $name ], 60 );
+	protected function container_status( $name, &$id = null ) {
+		$run = $this->docker( [ 'docker', 'inspect', '--format', '{{.State.Running}} {{.Id}}', $name ], 60 );
 		if ( 0 === $run['code'] ) {
-			return 'true' === trim( $run['stdout'] ) ? 'running' : 'exited';
+			list( $running, $id ) = explode( ' ', trim( $run['stdout'] ) . ' ', 2 );
+			$id                   = trim( $id );
+
+			return 'true' === $running ? 'running' : 'exited';
 		}
 		// Only Docker's own answer means none: a daemon that fails or hangs may still run it.
 		return 1 === $run['code'] && preg_match( '/no such (object|container)/i', $run['stderr'] ) ? false : 'unknown';
@@ -2120,7 +2125,7 @@ class Site_PHP_Compat {
 	/**
 	 * Remove a container if it still exists and confirm it is gone.
 	 *
-	 * @param string $name Container name.
+	 * @param string $name Container name or ID.
 	 *
 	 * @return bool
 	 */
