@@ -311,6 +311,9 @@ Feature: Check the PHP compatibility of a site's code
     Then the command should succeed
     When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4 --format=json' in the background
     And I wait up to 120 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-191.test | grep -qx true" succeeds
+    # Lock files site-command v3.11 left behind, which delete removes too.
+    And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.estimate-lock/bh-site-command-191.test"
+    And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel-lock/bh-site-command-191.test"
     And I run 'bin/ee site delete bh-site-command-191.test --yes'
     Then the command should succeed
     And the site "bh-site-command-191.test" should not exist
@@ -319,6 +322,7 @@ Feature: Check the PHP compatibility of a site's code
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.estimate-lock/bh-site-command-191.test" should not exist
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel-lock/bh-site-command-191.test" should not exist
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel/bh-site-command-191.test" should not exist
+    And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel/bh-site-command-191.test.taken" should not exist
     And STDERR should contain "Stopped the running php-compat check of bh-site-command-191.test; the delete goes on."
     When I wait up to 120 seconds for the background command to finish
     Then the JSON field "status" in STDOUT should be "cancelled"
@@ -538,7 +542,6 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-184.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
 
-  # Deterministic: a scan killed before its cleanup stands in for a running one (the race with a live scan is unit- and live-tested).
   Scenario: --cancel with nothing running says so
     Given the site "bh-site-command-184.test" exists, created with "--type=php"
     When I run 'bin/ee site php-compat bh-site-command-184.test --cancel --format=json'
@@ -555,6 +558,7 @@ Feature: Check the PHP compatibility of a site's code
       """
     And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
 
+  # Deterministic: a scan killed before its cleanup stands in for a running one (the race with a live scan is unit- and live-tested).
   Scenario: --cancel stops the container of a check and removes its temporary directory
     Given the compat-scanner image is available
     And the site "bh-site-command-184.test" exists, created with "--type=php"
