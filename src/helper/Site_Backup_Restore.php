@@ -2530,7 +2530,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$old    = '' === $found['path'] ? null : $this->rclone_config( $found['path'] );
 		$target = $this->portable_rclone_config_target( $found, $old );
 
-		// Download before removing anything, so an offline host keeps the rclone it has.
+		// Fetch the script before removing anything, so a host that can't reach rclone.org keeps the rclone it has.
 		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
 		$fetch  = EE::launch( sprintf( 'curl -fsSL --max-time 60 %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
 		if ( $fetch->return_code ) {
@@ -2541,11 +2541,23 @@ DEALLOCATE PREPARE ee_stmt;
 		// install.sh unpacks the release zip with unzip.
 		$this->check_and_install( 'unzip', 'unzip' );
 
+		// install.sh downloads the release only after the package is gone; keep a copy to put back if that fails.
+		$copy = '';
+		if ( in_array( $found['owner'], [ 'dpkg', 'rpm' ], true ) ) {
+			$copy = tempnam( sys_get_temp_dir(), 'ee-rclone-old' );
+			if ( EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $found['path'] ), escapeshellarg( $copy ) ) )->return_code ) {
+				unlink( $copy );
+				unlink( $script );
+				$this->rclone_install_failed( $found, sprintf( 'Could not keep a copy of %s.', $found['path'] ) );
+			}
+		}
+
 		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
 		$owners = array_filter( array_unique( [ $found['owner'], $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['owner'] ] ) );
 		foreach ( $owners as $owner ) {
 			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $owner ] )->return_code ) {
 				unlink( $script );
+				$this->restore_packaged_rclone( $found, $copy );
 				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $owner ) );
 			}
 		}
@@ -2572,7 +2584,11 @@ DEALLOCATE PREPARE ee_stmt;
 			if ( 124 === $install->return_code ) {
 				$output = sprintf( 'the installer timed out after %d seconds', self::RCLONE_INSTALL_TIMEOUT );
 			}
+			$this->restore_packaged_rclone( $found, $copy );
 			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
+		}
+		if ( '' !== $copy ) {
+			unlink( $copy );
 		}
 
 		$new = $this->rclone_config( $after['path'] );
@@ -2589,6 +2605,23 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$was = '' === $found['path'] ? 'not installed' : $found['version'];
 		EE::log( sprintf( 'Installed the official rclone %s (was %s).', $after['version'], $was ?: 'an unknown version' ) );
+	}
+
+	/**
+	 * Put the copy of a removed package's rclone back when nothing replaced it, so the host keeps a working rclone.
+	 *
+	 * @param array  $found inspect_rclone() result for the packaged rclone.
+	 * @param string $copy  Its copy, or '' when none was kept.
+	 */
+	private function restore_packaged_rclone( array $found, $copy ) {
+		if ( '' === $copy ) {
+			return;
+		}
+		$missing = '' === $this->inspect_rclone( $found['path'] )['path'];
+		if ( $missing && ! EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $copy ), escapeshellarg( $found['path'] ) ) )->return_code ) {
+			EE::log( sprintf( 'Put rclone %s back at %s.', $found['version'], $found['path'] ) );
+		}
+		unlink( $copy );
 	}
 
 	/**
