@@ -2520,6 +2520,9 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param array $found inspect_rclone() result for the current rclone.
 	 */
 	private function install_official_rclone( array $found ) {
+		$old    = '' === $found['path'] ? null : $this->rclone_config( $found['path'] );
+		$target = $this->portable_rclone_config_target( $found, $old );
+
 		// Download before removing anything, so an offline host keeps the rclone it has.
 		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
 		$fetch  = EE::launch( sprintf( 'curl -fsSL %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
@@ -2543,11 +2546,15 @@ DEALLOCATE PREPARE ee_stmt;
 		// Exit codes can't be trusted (3 means already up to date); the re-check below decides.
 		$install = EE::launch( 'bash ' . escapeshellarg( $script ) );
 		unlink( $script );
+		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
+		if ( $official_ok && '' !== $target ) {
+			$this->move_rclone_config( $old['file'], $target );
+		}
 		$after = $this->inspect_rclone();
 
 		// An older unpackaged copy earlier in PATH (e.g. /usr/local/bin) still shadows the new official build.
 		$shadowed = '' !== $after['problem'] && '' === $after['owner'] && self::RCLONE_OFFICIAL_PATH !== $after['path'];
-		if ( $shadowed && '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'] ) {
+		if ( $shadowed && $official_ok ) {
 			EE::launch( 'rm -f ' . escapeshellarg( $after['path'] ) );
 			$after = $this->inspect_rclone();
 		}
@@ -2557,8 +2564,95 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
 		}
 
+		$new = $this->rclone_config( $after['path'] );
+		if ( $old && ( ! $new || $new['remotes'] !== $old['remotes'] ) ) {
+			$new_file = $new ? $new['file'] : 'no config file';
+			$this->rclone_config_failed( sprintf(
+				'rclone %s used the remotes in %s, but the official rclone reads %s and lists other remotes. Copy them into %s, then re-run.',
+				$found['version'],
+				$old['file'],
+				$new_file,
+				$new_file
+			) );
+		}
+
 		$was = '' === $found['path'] ? 'not installed' : $found['version'];
 		EE::log( sprintf( 'Installed the official rclone %s (was %s).', $after['version'], $was ?: 'an unknown version' ) );
+	}
+
+	/**
+	 * The config file the rclone at $path reads, and its sorted remotes; null when it names no file.
+	 *
+	 * @param string $path
+	 *
+	 * @return array|null
+	 */
+	private function rclone_config( $path ) {
+		$lines = explode( "\n", trim( EE::launch( escapeshellarg( $path ) . ' config file' )->stdout ) );
+		$file  = end( $lines );
+		if ( '/' !== substr( $file, 0, 1 ) ) {
+			return null;
+		}
+		$remotes = explode( "\n", trim( EE::launch( escapeshellarg( $path ) . ' listremotes' )->stdout ) );
+		sort( $remotes );
+
+		return compact( 'file', 'remotes' );
+	}
+
+	/**
+	 * Where the official build will look for a config that rclone reads from beside the replaced binary (portable
+	 * mode), or '' when nothing has to move. Stops while nothing is changed when that place already holds a config.
+	 *
+	 * @param array      $found inspect_rclone() result.
+	 * @param array|null $old   rclone_config() of the replaced binary.
+	 *
+	 * @return string
+	 */
+	private function portable_rclone_config_target( array $found, $old ) {
+		// rclone looks beside its resolved executable, so a config beside /usr/bin/rclone stays in use.
+		$dir = dirname( realpath( $found['path'] ) ?: $found['path'] );
+		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || "$dir/rclone.conf" !== $old['file'] || dirname( self::RCLONE_OFFICIAL_PATH ) === $dir ) {
+			return '';
+		}
+
+		$target = ( getenv( 'XDG_CONFIG_HOME' ) ?: getenv( 'HOME' ) . '/.config' ) . '/rclone/rclone.conf';
+		if ( file_exists( $target ) ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %1$s reads %2$s from beside its binary, where the official rclone will not look, and %3$s exists. '
+				. 'Merge the remotes of %2$s into %3$s, delete %2$s, then re-run.',
+				$found['version'],
+				$old['file'],
+				$target
+			) );
+		}
+
+		return $target;
+	}
+
+	/**
+	 * @param string $from
+	 * @param string $to Must not exist yet.
+	 */
+	private function move_rclone_config( $from, $to ) {
+		$this->fs->mkdir( dirname( $to ) );
+		chmod( dirname( $to ), 0700 );
+		$content = file_get_contents( $from );
+		// 'x' refuses to replace a config created since the check.
+		$out = fopen( $to, 'x' );
+		if ( false === $content || ! $out || strlen( $content ) !== fwrite( $out, $content ) || ! fclose( $out ) ) {
+			$this->rclone_config_failed( sprintf( 'Could not move the rclone config %s to %s. Move it there, then re-run.', $from, $to ) );
+		}
+		chmod( $to, 0600 );
+		unlink( $from );
+		EE::log( sprintf( 'Moved the rclone config %s to %s, where the official rclone reads it.', $from, $to ) );
+	}
+
+	/**
+	 * @param string $message
+	 */
+	private function rclone_config_failed( $message ) {
+		$this->capture_error( $message, self::ERROR_TYPE_CONFIG, 2001 );
+		EE::error( $message );
 	}
 
 	/**
