@@ -2527,8 +2527,10 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param array $found inspect_rclone() result for the current rclone.
 	 */
 	private function install_official_rclone( array $found ) {
-		$old    = '' === $found['path'] ? null : $this->rclone_config( $found['path'] );
-		$target = $this->portable_rclone_config_target( $found, $old );
+		$old      = '' === $found['path'] ? '' : $this->rclone_config_file( $found['path'] );
+		$target   = $this->portable_rclone_config_target( $found, $old );
+		$expected = '' !== $target ? $target : $old;
+		$this->check_no_config_beside_official_rclone( $found, $old );
 
 		// Fetch the script before removing anything, so a host that can't reach rclone.org keeps the rclone it has.
 		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
@@ -2568,7 +2570,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
 		$moved       = $official_ok && '' !== $target;
 		if ( $moved ) {
-			$this->move_rclone_config( $old['file'], $target );
+			$this->move_rclone_config( $old, $target );
 		}
 		$after = $this->inspect_rclone();
 
@@ -2591,15 +2593,14 @@ DEALLOCATE PREPARE ee_stmt;
 			unlink( $copy );
 		}
 
-		$new = $this->rclone_config( $after['path'] );
-		if ( $old && ( ! $new || $new['remotes'] !== $old['remotes'] ) ) {
-			$new_file = $new ? $new['file'] : 'no config file';
+		// Same-named remotes in another file may point elsewhere, so only the same file keeps backups where they were.
+		$new = $this->rclone_config_file( $after['path'] );
+		if ( '' !== $old && $new !== $expected ) {
 			$this->rclone_config_failed( sprintf(
-				'rclone %s used the remotes in %s, but the official rclone reads %s and lists other remotes. Copy them into %s, then re-run.',
+				'rclone %1$s read %2$s, but the official rclone reads %3$s. Copy the remotes you need into %3$s, then re-run.',
 				$found['version'],
-				$moved ? $target : $old['file'],
-				$new_file,
-				$new_file
+				$expected,
+				'' !== $new ? $new : 'no config file'
 			) );
 		}
 
@@ -2625,37 +2626,50 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * The config file the rclone at $path reads, and its sorted remotes; null when it names no file.
-	 *
 	 * @param string $path
 	 *
-	 * @return array|null
+	 * @return string The config file the rclone at $path reads; '' when it names none.
 	 */
-	private function rclone_config( $path ) {
+	private function rclone_config_file( $path ) {
 		$lines = explode( "\n", trim( EE::launch( escapeshellarg( $path ) . ' config file' )->stdout ) );
 		$file  = end( $lines );
-		if ( '/' !== substr( $file, 0, 1 ) ) {
-			return null;
-		}
-		$remotes = explode( "\n", trim( EE::launch( escapeshellarg( $path ) . ' listremotes' )->stdout ) );
-		sort( $remotes );
 
-		return compact( 'file', 'remotes' );
+		return '/' === substr( $file, 0, 1 ) ? $file : '';
+	}
+
+	/**
+	 * Stop while nothing is changed when a config beside /usr/bin/rclone would be read instead of the one in use.
+	 *
+	 * @param array  $found inspect_rclone() result.
+	 * @param string $old   Config file of the replaced rclone; '' when it names none.
+	 */
+	private function check_no_config_beside_official_rclone( array $found, $old ) {
+		$beside = dirname( self::RCLONE_OFFICIAL_PATH ) . '/rclone.conf';
+		if ( '' === $old || getenv( 'RCLONE_CONFIG' ) || $beside === $old || ! file_exists( $beside ) ) {
+			return;
+		}
+		$this->rclone_config_failed( sprintf(
+			'rclone %1$s reads %2$s, but the official rclone would read %3$s beside it instead. '
+			. 'Move the remotes you need from %3$s into %2$s and delete %3$s, then re-run.',
+			$found['version'],
+			$old,
+			$beside
+		) );
 	}
 
 	/**
 	 * Where the official build will look for a config that rclone reads from beside the replaced binary (portable
 	 * mode), or '' when nothing has to move. Stops while nothing is changed when that place already holds a config.
 	 *
-	 * @param array      $found inspect_rclone() result.
-	 * @param array|null $old   rclone_config() of the replaced binary.
+	 * @param array  $found inspect_rclone() result.
+	 * @param string $old   rclone_config_file() of the replaced binary.
 	 *
 	 * @return string
 	 */
 	private function portable_rclone_config_target( array $found, $old ) {
 		// rclone looks beside its resolved executable, so a config beside /usr/bin/rclone stays in use.
 		$dir = dirname( realpath( $found['path'] ) ?: $found['path'] );
-		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || "$dir/rclone.conf" !== $old['file'] || dirname( self::RCLONE_OFFICIAL_PATH ) === $dir ) {
+		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || "$dir/rclone.conf" !== $old || dirname( self::RCLONE_OFFICIAL_PATH ) === $dir ) {
 			return '';
 		}
 
@@ -2668,7 +2682,7 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->rclone_config_failed( sprintf(
 				'rclone %s reads %s from beside its binary, and HOME is not set to tell where the official rclone will look. Set HOME, then re-run.',
 				$found['version'],
-				$old['file']
+				$old
 			) );
 		}
 		$target = $config_home . '/rclone/rclone.conf';
@@ -2677,7 +2691,7 @@ DEALLOCATE PREPARE ee_stmt;
 				'rclone %1$s reads %2$s from beside its binary, where the official rclone will not look, and %3$s exists. '
 				. 'Merge the remotes of %2$s into %3$s, delete %2$s, then re-run.',
 				$found['version'],
-				$old['file'],
+				$old,
 				$target
 			) );
 		}
