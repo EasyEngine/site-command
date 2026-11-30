@@ -23,12 +23,22 @@ class Site_Backup_Restore {
 	const ERROR_TYPE_INTERRUPTED = 'interrupted';           // Killed/stopped
 	const ERROR_TYPE_UNKNOWN = 'unknown_error';             // Unexpected
 
-	// Minimum rclone version that supports each download flag added after the
-	// original multi-thread support. Older rclone rejects unknown flags and
-	// aborts the copy, so these are only passed when the installed rclone is new
-	// enough. (Update if upstream confirms different introduction versions.)
-	const RCLONE_MIN_VERSION_MT_WRITE_BUFFER = '1.63.0'; // --multi-thread-write-buffer-size (rclone v1.63.0)
-	const RCLONE_MIN_VERSION_MT_CHUNK_SIZE   = '1.64.0'; // --multi-thread-chunk-size (rclone v1.64.0)
+	// Oldest rclone EE runs: 1.64.0 added --multi-thread-chunk-size, and 1.64.1 fixed its new multi-thread and S3 code.
+	const RCLONE_MIN_VERSION = '1.64.1';
+	const RCLONE_INSTALLER   = 'https://rclone.org/install.sh';
+	const RCLONE_INSTALL_CMD = 'curl -fsSL https://rclone.org/install.sh | sudo bash';
+	// install.sh writes /usr/bin/rclone on Linux, the same file a distro package owns.
+	const RCLONE_OFFICIAL_PATH = '/usr/bin/rclone';
+	// Backups run unattended (cron, EasyEngine Dashboard): no debconf, conffile or needrestart prompt may wait for an
+	// answer, and needrestart must not restart services such as Docker in the middle of one.
+	const APT_GET = 'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get'
+		. ' -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold';
+	// Remove, never purge: the official build must not be overwritten or shadowed by the package later.
+	const RCLONE_PACKAGE_REMOVE = [
+		'dpkg' => self::APT_GET . ' remove -y rclone < /dev/null',
+		'rpm'  => 'dnf remove -y rclone || yum remove -y rclone',
+		'snap' => 'snap remove rclone',
+	];
 
 	// 2: backups live under <rclone-path>/<site>/<host-id>/ and WP archives hold all of app/ except WP core.
 	const BACKUP_FORMAT         = 2;
@@ -2401,24 +2411,11 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * Verify rclone is installed and the configured backend exists.
-	 *
-	 * Extracted from pre_backup_restore_checks() so read-only paths (e.g.
-	 * `ee site backup --list`) can run it before invoking rclone and surface a
-	 * friendly message instead of a raw "sh: 1: rclone: not found".
+	 * Verify an official rclone is installed (installing it if needed) and the configured backend exists.
+	 * Read-only paths such as `ee site backup --list` run it too, before their first rclone call.
 	 */
 	private function check_rclone_available() {
-		$command     = 'rclone --version';
-		$return_code = EE::exec( $command );
-
-		if ( ! $return_code ) {
-			$this->capture_error(
-				'rclone is not installed',
-				self::ERROR_TYPE_CONFIG,
-				2001
-			);
-			EE::error( 'rclone is not installed. Please install rclone for backup/restore: https://rclone.org/downloads/#script-download-and-install' );
-		}
+		$this->ensure_official_rclone();
 
 		$command = 'rclone listremotes';
 		$output  = EE::launch( $command );
@@ -2436,6 +2433,142 @@ DEALLOCATE PREPARE ee_stmt;
 			);
 			EE::error( sprintf( 'rclone backend "%s" does not exist. Please create it using `rclone config`', $rclone_backend ) );
 		}
+	}
+
+	/**
+	 * Replace a missing, too old or distro-packaged rclone with the official stable build.
+	 */
+	private function ensure_official_rclone() {
+		$found = $this->inspect_rclone();
+		if ( '' === $found['problem'] ) {
+			return;
+		}
+		if ( IS_DARWIN || '0' !== trim( EE::launch( 'id -u' )->stdout ) ) {
+			$this->rclone_install_failed( $found, 'EasyEngine installs it automatically only when run as root on Linux.' );
+		}
+
+		// Cron backups of several sites can start together: only one may remove and install rclone.
+		$this->fs->mkdir( EE_BACKUP_DIR );
+		$lock = fopen( EE_BACKUP_DIR . '/rclone-install.lock', 'c' );
+		flock( $lock, LOCK_EX );
+		$found = $this->inspect_rclone();
+		if ( '' !== $found['problem'] ) {
+			$this->install_official_rclone( $found );
+		}
+		flock( $lock, LOCK_UN );
+		fclose( $lock );
+	}
+
+	/**
+	 * The rclone at $bin (PATH lookup for a bare name): path, `rclone version` string, owning package manager, and
+	 * why EE won't use it ('' when it is an official build at RCLONE_MIN_VERSION or newer).
+	 *
+	 * @param string $bin
+	 *
+	 * @return array
+	 */
+	private function inspect_rclone( $bin = 'rclone' ) {
+		$path = trim( EE::launch( 'command -v ' . escapeshellarg( $bin ) )->stdout );
+		if ( '' === $path ) {
+			return [
+				'path'    => '',
+				'version' => '',
+				'owner'   => '',
+				'problem' => 'is not installed',
+			];
+		}
+
+		$first_line = strtok( EE::launch( escapeshellarg( $path ) . ' version' )->stdout, "\n" );
+		$version    = preg_match( '/^rclone (v\S+)/', (string) $first_line, $m ) ? $m[1] : '';
+		$owner      = $this->rclone_package_owner( $path );
+
+		if ( ! preg_match( '/^v(\d+\.\d+\.\d+)/', $version, $m ) ) {
+			$problem = 'reports no version';
+		} elseif ( '-DEV' === substr( $version, -4 ) ) {
+			$problem = sprintf( '%s is a distro build', $version );
+		} elseif ( '' !== $owner ) {
+			$problem = sprintf( '%s is installed by %s', $version, $owner );
+		} elseif ( version_compare( $m[1], self::RCLONE_MIN_VERSION, '<' ) ) {
+			$problem = sprintf( '%s is older than v%s', $version, self::RCLONE_MIN_VERSION );
+		} else {
+			$problem = '';
+		}
+
+		return compact( 'path', 'version', 'owner', 'problem' );
+	}
+
+	/**
+	 * @param string $path
+	 *
+	 * @return string 'dpkg', 'rpm', 'snap' or '' for a binary no package manager owns.
+	 */
+	private function rclone_package_owner( $path ) {
+		if ( 0 === strpos( $path, '/snap/' ) ) {
+			return 'snap';
+		}
+		$real = escapeshellarg( realpath( $path ) ?: $path );
+		if ( EE::exec( "dpkg -S $real" ) ) {
+			return 'dpkg';
+		}
+
+		return EE::exec( "rpm -qf $real" ) ? 'rpm' : '';
+	}
+
+	/**
+	 * Remove a distro rclone and run the official installer, then confirm the rclone first in PATH is usable.
+	 *
+	 * @param array $found inspect_rclone() result for the current rclone.
+	 */
+	private function install_official_rclone( array $found ) {
+		// Download before removing anything, so an offline host keeps the rclone it has.
+		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
+		$fetch  = EE::launch( sprintf( 'curl -fsSL %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
+		if ( $fetch->return_code ) {
+			unlink( $script );
+			$this->rclone_install_failed( $found, sprintf( 'Could not download the installer (%s).', trim( $fetch->stderr ) ) );
+		}
+
+		// install.sh unpacks the release zip with unzip.
+		$this->check_and_install( 'unzip', 'unzip' );
+
+		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
+		$owners = array_filter( array_unique( [ $found['owner'], $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['owner'] ] ) );
+		foreach ( $owners as $owner ) {
+			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $owner ] )->return_code ) {
+				unlink( $script );
+				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $owner ) );
+			}
+		}
+
+		// Exit codes can't be trusted (3 means already up to date); the re-check below decides.
+		$install = EE::launch( 'bash ' . escapeshellarg( $script ) );
+		unlink( $script );
+		$after = $this->inspect_rclone();
+
+		// An older unpackaged copy earlier in PATH (e.g. /usr/local/bin) still shadows the new official build.
+		$shadowed = '' !== $after['problem'] && '' === $after['owner'] && self::RCLONE_OFFICIAL_PATH !== $after['path'];
+		if ( $shadowed && '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'] ) {
+			EE::launch( 'rm -f ' . escapeshellarg( $after['path'] ) );
+			$after = $this->inspect_rclone();
+		}
+
+		if ( '' !== $after['problem'] ) {
+			$output = trim( $install->stderr ?: $install->stdout );
+			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
+		}
+
+		$was = '' === $found['path'] ? 'not installed' : $found['version'];
+		EE::log( sprintf( 'Installed the official rclone %s (was %s).', $after['version'], $was ?: 'an unknown version' ) );
+	}
+
+	/**
+	 * @param array  $found  inspect_rclone() result.
+	 * @param string $reason Why the official build could not be installed.
+	 */
+	private function rclone_install_failed( array $found, $reason ) {
+		$message = sprintf( 'rclone %s, and the official build could not be installed. %s', $found['problem'], $reason );
+		$this->capture_error( $message, self::ERROR_TYPE_CONFIG, 2001 );
+		EE::error( sprintf( '%s Install it with `%s` (remove a distro rclone package first), then re-run.', $message, self::RCLONE_INSTALL_CMD ) );
 	}
 
 	private function pre_backup_restore_checks() {
@@ -2558,9 +2691,7 @@ DEALLOCATE PREPARE ee_stmt;
 			} else {
 				$status = EE::exec( 'apt-get --version' );
 				if ( $status ) {
-					// Backups run unattended (cron, EasyEngine Dashboard): no debconf, conffile or needrestart prompt may wait for an
-					// answer, and needrestart must not restart services such as Docker in the middle of one (BKP-3).
-					$apt = 'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold';
+					$apt = self::APT_GET;
 					EE::exec( "$apt update < /dev/null" );
 					EE::exec( "$apt install -y $name < /dev/null" );
 					if ( ! EE::exec( "command -v $command" ) ) {
@@ -3257,20 +3388,6 @@ DEALLOCATE PREPARE ee_stmt;
 		return intval( EE::launch( $command )->stdout );
 	}
 
-	/**
-	 * Installed rclone version as a dotted string (e.g. "1.66.0"), or '' if it
-	 * cannot be determined. Used to gate download flags that older rclone lacks.
-	 *
-	 * @return string
-	 */
-	private function get_rclone_version() {
-		// `rclone version` prints e.g. "rclone v1.66.0" on its first line.
-		$output  = EE::launch( "rclone version | head -n1 | awk '{print $2}'" )->stdout;
-		$version = ltrim( trim( $output ), 'v' );
-
-		return preg_match( '/^[0-9]+\.[0-9]+/', $version ) ? $version : '';
-	}
-
 	private function rclone_download( $path ) {
 		$cpu_cores     = intval( EE::launch( 'nproc' )->stdout );
 		$available_ram = $this->get_available_ram_mb();
@@ -3318,23 +3435,11 @@ DEALLOCATE PREPARE ee_stmt;
 		$mt_streams    = max( 1, min( $cpu_cores * 2, 32, intval( floor( $stream_budget / $per_stream_mem ) ) ) );
 		$buffer_size   = $buffer_mb . 'M';
 
-		// --multi-thread-write-buffer-size and --multi-thread-chunk-size were added
-		// after the original multi-thread support; older rclone aborts on unknown
-		// flags, so only pass them when the installed rclone is new enough. The
-		// budget above already assumes their defaults, so gating them out changes
-		// only which knobs reach rclone, not the computed footprint.
-		$rclone_version = $this->get_rclone_version();
-		$mt_flags       = sprintf( '--multi-thread-streams %d', $mt_streams );
-		if ( $rclone_version && version_compare( $rclone_version, self::RCLONE_MIN_VERSION_MT_WRITE_BUFFER, '>=' ) ) {
-			$mt_flags .= sprintf( ' --multi-thread-write-buffer-size %dKi', $mt_write_buffer );
-		}
-		if ( $rclone_version && version_compare( $rclone_version, self::RCLONE_MIN_VERSION_MT_CHUNK_SIZE, '>=' ) ) {
-			$mt_flags .= sprintf( ' --multi-thread-chunk-size %dM', $mt_chunk_size );
-		}
+		$mt_flags = sprintf( '--multi-thread-streams %d --multi-thread-write-buffer-size %dKi', $mt_streams, $mt_write_buffer );
+		$mt_flags .= sprintf( ' --multi-thread-chunk-size %dM', $mt_chunk_size );
 
 		EE::debug( sprintf(
-			'rclone download tuning: rclone=%s available_ram=%dMB budget=%dMB transfers=%d buffer-size=%s multi-thread-streams=%d mt-write-buffer=%dKi mt-chunk-size=%dM (est. peak ~%dMB)',
-			$rclone_version ?: 'unknown',
+			'rclone download tuning: available_ram=%dMB budget=%dMB transfers=%d buffer-size=%s multi-thread-streams=%d mt-write-buffer=%dKi mt-chunk-size=%dM (est. peak ~%dMB)',
 			$available_ram,
 			$budget,
 			$transfers,
