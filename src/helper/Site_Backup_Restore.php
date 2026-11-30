@@ -2464,7 +2464,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 	/**
 	 * The rclone at $bin (PATH lookup for a bare name): path, `rclone version` string, owning package manager, and
-	 * why EE won't use it ('' when it is an official build at RCLONE_MIN_VERSION or newer).
+	 * why EE won't use it ('' when it is an official stable build at RCLONE_MIN_VERSION or newer).
 	 *
 	 * @param string $bin
 	 *
@@ -2491,6 +2491,8 @@ DEALLOCATE PREPARE ee_stmt;
 			$problem = sprintf( '%s is a distro build', $version );
 		} elseif ( '' !== $owner ) {
 			$problem = sprintf( '%s is installed by %s', $version, $owner );
+		} elseif ( "v$m[1]" !== $version ) {
+			$problem = sprintf( '%s is not a stable release', $version );
 		} elseif ( version_compare( $m[1], self::RCLONE_MIN_VERSION, '<' ) ) {
 			$problem = sprintf( '%s is older than v%s', $version, self::RCLONE_MIN_VERSION );
 		} else {
