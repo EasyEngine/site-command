@@ -2528,7 +2528,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function install_official_rclone( array $found ) {
 		$old      = '' === $found['path'] ? '' : $this->rclone_config_file( $found['path'] );
-		$target   = $this->portable_rclone_config_target( $found, $old );
+		$target   = $this->rclone_config_target( $found, $old );
 		$expected = '' !== $target ? $target : $old;
 		$this->check_no_config_beside_official_rclone( $found, $old );
 
@@ -2554,11 +2554,22 @@ DEALLOCATE PREPARE ee_stmt;
 			}
 		}
 
+		// `snap remove` deletes the config the snap keeps in its own home.
+		$snap_config = 'snap' === $found['owner'] && '' !== $target;
+		if ( $snap_config ) {
+			$this->copy_rclone_config( $old, $target );
+			EE::log( sprintf( 'Copied the rclone config %s to %s, where the official rclone reads it.', $old, $target ) );
+		}
+
 		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
 		$owners = array_filter( array_unique( [ $found['owner'], $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['owner'] ] ) );
 		foreach ( $owners as $owner ) {
 			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $owner ] )->return_code ) {
 				unlink( $script );
+				// While the snap keeps its config, the copy would only block the re-run as an existing default config.
+				if ( $snap_config && is_file( $old ) ) {
+					unlink( $target );
+				}
 				$this->restore_packaged_rclone( $found, $copy );
 				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $owner ) );
 			}
@@ -2568,7 +2579,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$install = EE::launch( sprintf( 'timeout -k 10 %d bash %s', self::RCLONE_INSTALL_TIMEOUT, escapeshellarg( $script ) ) );
 		unlink( $script );
 		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
-		$moved       = $official_ok && '' !== $target;
+		$moved       = $official_ok && '' !== $target && ! $snap_config;
 		if ( $moved ) {
 			$this->move_rclone_config( $old, $target );
 		}
@@ -2658,18 +2669,20 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * Where the official build will look for a config that rclone reads from beside the replaced binary (portable
-	 * mode), or '' when nothing has to move. Stops while nothing is changed when that place already holds a config.
+	 * Where the official build will look for a config the replaced rclone reads from beside its binary (portable mode)
+	 * or from inside its snap, or '' when nothing has to move. Stops while nothing is changed when it can't move safely.
 	 *
 	 * @param array  $found inspect_rclone() result.
 	 * @param string $old   rclone_config_file() of the replaced binary.
 	 *
 	 * @return string
 	 */
-	private function portable_rclone_config_target( array $found, $old ) {
+	private function rclone_config_target( array $found, $old ) {
 		// rclone looks beside its resolved executable, so a config beside /usr/bin/rclone stays in use.
-		$dir = dirname( realpath( $found['path'] ) ?: $found['path'] );
-		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || "$dir/rclone.conf" !== $old || dirname( self::RCLONE_OFFICIAL_PATH ) === $dir ) {
+		$dir      = dirname( realpath( $found['path'] ) ?: $found['path'] );
+		$portable = "$dir/rclone.conf" === $old && dirname( self::RCLONE_OFFICIAL_PATH ) !== $dir;
+		$snap     = 'snap' === $found['owner'] && is_file( $old );
+		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || ! ( $portable || $snap ) ) {
 			return '';
 		}
 
@@ -2680,16 +2693,19 @@ DEALLOCATE PREPARE ee_stmt;
 		// Without HOME rclone falls back to the passwd home, which EE would have to guess.
 		if ( ! $config_home ) {
 			$this->rclone_config_failed( sprintf(
-				'rclone %s reads %s from beside its binary, and HOME is not set to tell where the official rclone will look. Set HOME, then re-run.',
+				'rclone %s reads %s, and HOME is not set to tell where the official rclone will look. Set HOME, then re-run.',
 				$found['version'],
 				$old
 			) );
 		}
 		// rclone prints its config path cleaned, so a trailing '/' in HOME must not leave '//' to compare.
 		$target = preg_replace( '#/+#', '/', $config_home . '/rclone/rclone.conf' );
+		if ( $target === $old ) {
+			return '';
+		}
 		if ( file_exists( $target ) ) {
 			$this->rclone_config_failed( sprintf(
-				'rclone %1$s reads %2$s from beside its binary, where the official rclone will not look, and %3$s exists. '
+				'rclone %1$s reads %2$s, where the official rclone will not look, and %3$s exists. '
 				. 'Merge the remotes of %2$s into %3$s, delete %2$s, then re-run.',
 				$found['version'],
 				$old,
@@ -2715,14 +2731,22 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param string $to Must not exist yet.
 	 */
 	private function move_rclone_config( $from, $to ) {
+		$this->copy_rclone_config( $from, $to );
+		unlink( $from );
+		EE::log( sprintf( 'Moved the rclone config %s to %s, where the official rclone reads it.', $from, $to ) );
+	}
+
+	/**
+	 * @param string $from
+	 * @param string $to Must not exist yet.
+	 */
+	private function copy_rclone_config( $from, $to ) {
 		$this->fs->mkdir( dirname( $to ) );
 		chmod( dirname( $to ), 0700 );
 		if ( ! $this->copy_to_new_file( $from, $to ) ) {
 			$this->rclone_config_failed( sprintf( 'Could not move the rclone config %s to %s. Move it there, then re-run.', $from, $to ) );
 		}
 		chmod( $to, 0600 );
-		unlink( $from );
-		EE::log( sprintf( 'Moved the rclone config %s to %s, where the official rclone reads it.', $from, $to ) );
 	}
 
 	/**
