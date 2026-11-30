@@ -20,8 +20,6 @@ concurrency:
 env:
   CORE_REF: develop
   COMPOSE_VERSION: v5.5.1
-  # Not RCLONE_*: rclone reads those variables as its own flags.
-  RCLONE_RELEASE: v1.75.1
   # No public DNS (Let's Encrypt) or real backup storage on hosted runners.
   EXCLUDE_TAGS: '~@le&&~@remote-real'
   # le* lanes run @le against a local Pebble instead (.github/behat/pebble-setup.sh); @le-real needs the real service.
@@ -98,9 +96,9 @@ jobs:
           echo "hostname -I: $(hostname -I)"
           ip -4 route
           if [ -n "$EE_RCLONE_PATH" ]; then
-            curl -fsSL "https://github.com/rclone/rclone/releases/download/${RCLONE_RELEASE}/rclone-${RCLONE_RELEASE}-linux-amd64.zip" -o "$RUNNER_TEMP/rclone.zip"
-            unzip -q -j -o "$RUNNER_TEMP/rclone.zip" '*/rclone' -d "$RUNNER_TEMP"
-            sudo install -m 0755 "$RUNNER_TEMP/rclone" /usr/local/bin/rclone
+            # The official stable build, installed the way EE installs it on hosts.
+            curl -fsSL https://rclone.org/install.sh | sudo bash
+            rclone version
             sudo mkdir -p "$(dirname "$RCLONE_CONFIG")" /var/tmp/ee-rclone
             printf '[%s]\ntype = alias\nremote = /var/tmp/ee-rclone\n' "${EE_RCLONE_PATH%%:*}" | sudo tee "$RCLONE_CONFIG" >/dev/null
             sudo -E rclone listremotes
