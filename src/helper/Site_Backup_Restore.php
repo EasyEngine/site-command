@@ -2449,8 +2449,11 @@ DEALLOCATE PREPARE ee_stmt;
 
 		// Cron backups of several sites can start together: only one may remove and install rclone.
 		$this->fs->mkdir( EE_BACKUP_DIR );
-		$lock = fopen( EE_BACKUP_DIR . '/rclone-install.lock', 'c' );
-		flock( $lock, LOCK_EX );
+		$lock_file = EE_BACKUP_DIR . '/rclone-install.lock';
+		$lock      = @fopen( $lock_file, 'c' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported below.
+		if ( ! $lock || ! flock( $lock, LOCK_EX ) ) {
+			$this->rclone_install_failed( $found, sprintf( 'Could not lock %s.', $lock_file ) );
+		}
 		$found = $this->inspect_rclone();
 		if ( '' !== $found['problem'] ) {
 			$this->install_official_rclone( $found );
