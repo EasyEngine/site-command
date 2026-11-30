@@ -2441,20 +2441,20 @@ DEALLOCATE PREPARE ee_stmt;
 	 * Replace a missing, too old or distro-packaged rclone with the official stable build.
 	 */
 	private function ensure_official_rclone() {
-		$found = $this->inspect_rclone();
-		if ( '' === $found['problem'] ) {
+		if ( IS_DARWIN || '0' !== trim( EE::launch( 'id -u' )->stdout ) ) {
+			$found = $this->inspect_rclone();
+			if ( '' !== $found['problem'] ) {
+				$this->rclone_install_failed( $found, 'EasyEngine installs it automatically only when run as root on Linux.' );
+			}
 			return;
 		}
-		if ( IS_DARWIN || '0' !== trim( EE::launch( 'id -u' )->stdout ) ) {
-			$this->rclone_install_failed( $found, 'EasyEngine installs it automatically only when run as root on Linux.' );
-		}
 
-		// Cron backups of several sites can start together: only one may remove and install rclone.
+		// Cron backups of several sites can start together: an rclone seen mid-install could pass or be removed twice.
 		$this->fs->mkdir( EE_BACKUP_DIR );
 		$lock_file = EE_BACKUP_DIR . '/rclone-install.lock';
 		$lock      = @fopen( $lock_file, 'c' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported below.
 		if ( ! $lock || ! flock( $lock, LOCK_EX ) ) {
-			$this->rclone_install_failed( $found, sprintf( 'Could not lock %s.', $lock_file ) );
+			$this->rclone_config_failed( sprintf( 'Could not lock %s to check rclone.', $lock_file ) );
 		}
 		$found = $this->inspect_rclone();
 		if ( '' !== $found['problem'] ) {
