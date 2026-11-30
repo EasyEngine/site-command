@@ -2696,6 +2696,16 @@ DEALLOCATE PREPARE ee_stmt;
 				$target
 			) );
 		}
+		// rclone expands it to the config's own directory, which changes with the move.
+		if ( false !== strpos( file_get_contents( $old ), 'RCLONE_CONFIG_DIR' ) ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %1$s reads %2$s, which names files by RCLONE_CONFIG_DIR, and the official rclone will read it from %3$s. '
+				. 'Replace RCLONE_CONFIG_DIR in %2$s with absolute paths, then re-run.',
+				$found['version'],
+				$old,
+				$target
+			) );
+		}
 
 		return $target;
 	}
