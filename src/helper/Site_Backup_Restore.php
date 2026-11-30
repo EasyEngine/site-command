@@ -2547,7 +2547,8 @@ DEALLOCATE PREPARE ee_stmt;
 		$install = EE::launch( 'bash ' . escapeshellarg( $script ) );
 		unlink( $script );
 		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
-		if ( $official_ok && '' !== $target ) {
+		$moved       = $official_ok && '' !== $target;
+		if ( $moved ) {
 			$this->move_rclone_config( $old['file'], $target );
 		}
 		$after = $this->inspect_rclone();
@@ -2570,7 +2571,7 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->rclone_config_failed( sprintf(
 				'rclone %s used the remotes in %s, but the official rclone reads %s and lists other remotes. Copy them into %s, then re-run.',
 				$found['version'],
-				$old['file'],
+				$moved ? $target : $old['file'],
 				$new_file,
 				$new_file
 			) );
@@ -2615,7 +2616,19 @@ DEALLOCATE PREPARE ee_stmt;
 			return '';
 		}
 
-		$target = ( getenv( 'XDG_CONFIG_HOME' ) ?: getenv( 'HOME' ) . '/.config' ) . '/rclone/rclone.conf';
+		$config_home = getenv( 'XDG_CONFIG_HOME' );
+		if ( ! $config_home && getenv( 'HOME' ) ) {
+			$config_home = getenv( 'HOME' ) . '/.config';
+		}
+		// Without HOME rclone falls back to the passwd home, which EE would have to guess.
+		if ( ! $config_home ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %s reads %s from beside its binary, and HOME is not set to tell where the official rclone will look. Set HOME, then re-run.',
+				$found['version'],
+				$old['file']
+			) );
+		}
+		$target = $config_home . '/rclone/rclone.conf';
 		if ( file_exists( $target ) ) {
 			$this->rclone_config_failed( sprintf(
 				'rclone %1$s reads %2$s from beside its binary, where the official rclone will not look, and %3$s exists. '
@@ -2636,10 +2649,7 @@ DEALLOCATE PREPARE ee_stmt;
 	private function move_rclone_config( $from, $to ) {
 		$this->fs->mkdir( dirname( $to ) );
 		chmod( dirname( $to ), 0700 );
-		$content = file_get_contents( $from );
-		// 'x' refuses to replace a config created since the check.
-		$out = fopen( $to, 'x' );
-		if ( false === $content || ! $out || strlen( $content ) !== fwrite( $out, $content ) || ! fclose( $out ) ) {
+		if ( ! $this->copy_to_new_file( $from, $to ) ) {
 			$this->rclone_config_failed( sprintf( 'Could not move the rclone config %s to %s. Move it there, then re-run.', $from, $to ) );
 		}
 		chmod( $to, 0600 );
