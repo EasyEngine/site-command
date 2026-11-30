@@ -29,6 +29,8 @@ class Site_Backup_Restore {
 	const RCLONE_INSTALL_CMD = 'curl -fsSL https://rclone.org/install.sh | sudo bash';
 	// install.sh writes /usr/bin/rclone on Linux, the same file a distro package owns.
 	const RCLONE_OFFICIAL_PATH = '/usr/bin/rclone';
+	// Seconds for install.sh to fetch and unpack the release; a stalled download must not hang the backup.
+	const RCLONE_INSTALL_TIMEOUT = 600;
 	// Backups run unattended (cron, EasyEngine Dashboard): no debconf, conffile or needrestart prompt may wait for an
 	// answer, and needrestart must not restart services such as Docker in the middle of one.
 	const APT_GET = 'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get'
@@ -2530,7 +2532,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		// Download before removing anything, so an offline host keeps the rclone it has.
 		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
-		$fetch  = EE::launch( sprintf( 'curl -fsSL %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
+		$fetch  = EE::launch( sprintf( 'curl -fsSL --max-time 60 %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
 		if ( $fetch->return_code ) {
 			unlink( $script );
 			$this->rclone_install_failed( $found, sprintf( 'Could not download the installer (%s).', trim( $fetch->stderr ) ) );
@@ -2549,7 +2551,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		// Exit codes can't be trusted (3 means already up to date); the re-check below decides.
-		$install = EE::launch( 'bash ' . escapeshellarg( $script ) );
+		$install = EE::launch( sprintf( 'timeout -k 10 %d bash %s', self::RCLONE_INSTALL_TIMEOUT, escapeshellarg( $script ) ) );
 		unlink( $script );
 		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
 		$moved       = $official_ok && '' !== $target;
@@ -2567,6 +2569,9 @@ DEALLOCATE PREPARE ee_stmt;
 
 		if ( '' !== $after['problem'] ) {
 			$output = trim( $install->stderr ?: $install->stdout );
+			if ( 124 === $install->return_code ) {
+				$output = sprintf( 'the installer timed out after %d seconds', self::RCLONE_INSTALL_TIMEOUT );
+			}
 			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
 		}
 
