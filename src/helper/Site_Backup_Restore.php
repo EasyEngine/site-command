@@ -2685,7 +2685,8 @@ DEALLOCATE PREPARE ee_stmt;
 				$old
 			) );
 		}
-		$target = $config_home . '/rclone/rclone.conf';
+		// rclone prints its config path cleaned, so a trailing '/' in HOME must not leave '//' to compare.
+		$target = preg_replace( '#/+#', '/', $config_home . '/rclone/rclone.conf' );
 		if ( file_exists( $target ) ) {
 			$this->rclone_config_failed( sprintf(
 				'rclone %1$s reads %2$s from beside its binary, where the official rclone will not look, and %3$s exists. '
