@@ -23,12 +23,24 @@ class Site_Backup_Restore {
 	const ERROR_TYPE_INTERRUPTED = 'interrupted';           // Killed/stopped
 	const ERROR_TYPE_UNKNOWN = 'unknown_error';             // Unexpected
 
-	// Minimum rclone version that supports each download flag added after the
-	// original multi-thread support. Older rclone rejects unknown flags and
-	// aborts the copy, so these are only passed when the installed rclone is new
-	// enough. (Update if upstream confirms different introduction versions.)
-	const RCLONE_MIN_VERSION_MT_WRITE_BUFFER = '1.63.0'; // --multi-thread-write-buffer-size (rclone v1.63.0)
-	const RCLONE_MIN_VERSION_MT_CHUNK_SIZE   = '1.64.0'; // --multi-thread-chunk-size (rclone v1.64.0)
+	// Oldest rclone EE runs: 1.64.0 added --multi-thread-chunk-size, and 1.64.1 fixed its new multi-thread and S3 code.
+	const RCLONE_MIN_VERSION = '1.64.1';
+	const RCLONE_INSTALLER   = 'https://rclone.org/install.sh';
+	const RCLONE_INSTALL_CMD = 'curl -fsSL https://rclone.org/install.sh | sudo bash';
+	// install.sh writes /usr/bin/rclone on Linux, the same file a distro package owns.
+	const RCLONE_OFFICIAL_PATH = '/usr/bin/rclone';
+	// Seconds for install.sh to fetch and unpack the release; a stalled download must not hang the backup.
+	const RCLONE_INSTALL_TIMEOUT = 600;
+	// Backups run unattended (cron, EasyEngine Dashboard): no debconf, conffile or needrestart prompt may wait for an
+	// answer, and needrestart must not restart services such as Docker in the middle of one.
+	const APT_GET = 'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get'
+		. ' -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold';
+	// Remove, never purge: the official build must not be overwritten or shadowed by the package later.
+	const RCLONE_PACKAGE_REMOVE = [
+		'dpkg' => self::APT_GET . ' remove -y rclone < /dev/null',
+		'rpm'  => 'dnf remove -y rclone || yum remove -y rclone',
+		'snap' => 'snap remove rclone',
+	];
 
 	// 2: backups live under <rclone-path>/<site>/<host-id>/ and WP archives hold all of app/ except WP core.
 	const BACKUP_FORMAT         = 2;
@@ -2401,24 +2413,11 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * Verify rclone is installed and the configured backend exists.
-	 *
-	 * Extracted from pre_backup_restore_checks() so read-only paths (e.g.
-	 * `ee site backup --list`) can run it before invoking rclone and surface a
-	 * friendly message instead of a raw "sh: 1: rclone: not found".
+	 * Verify an official rclone is installed (installing it if needed) and the configured backend exists.
+	 * Read-only paths such as `ee site backup --list` run it too, before their first rclone call.
 	 */
 	private function check_rclone_available() {
-		$command     = 'rclone --version';
-		$return_code = EE::exec( $command );
-
-		if ( ! $return_code ) {
-			$this->capture_error(
-				'rclone is not installed',
-				self::ERROR_TYPE_CONFIG,
-				2001
-			);
-			EE::error( 'rclone is not installed. Please install rclone for backup/restore: https://rclone.org/downloads/#script-download-and-install' );
-		}
+		$this->ensure_official_rclone();
 
 		$command = 'rclone listremotes';
 		$output  = EE::launch( $command );
@@ -2436,6 +2435,336 @@ DEALLOCATE PREPARE ee_stmt;
 			);
 			EE::error( sprintf( 'rclone backend "%s" does not exist. Please create it using `rclone config`', $rclone_backend ) );
 		}
+	}
+
+	/**
+	 * Replace a missing, too old or distro-packaged rclone with the official stable build.
+	 */
+	private function ensure_official_rclone() {
+		if ( IS_DARWIN || '0' !== trim( EE::launch( 'id -u' )->stdout ) ) {
+			$found = $this->inspect_rclone();
+			if ( '' !== $found['problem'] ) {
+				$this->rclone_install_failed( $found, 'EasyEngine installs it automatically only when run as root on Linux.' );
+			}
+			return;
+		}
+
+		// Cron backups of several sites can start together: an rclone seen mid-install could pass or be removed twice.
+		$this->fs->mkdir( EE_BACKUP_DIR );
+		$lock_file = EE_BACKUP_DIR . '/rclone-install.lock';
+		$lock      = @fopen( $lock_file, 'c' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported below.
+		if ( ! $lock || ! flock( $lock, LOCK_EX ) ) {
+			$this->rclone_config_failed( sprintf( 'Could not lock %s to check rclone.', $lock_file ) );
+		}
+		$found = $this->inspect_rclone();
+		if ( '' !== $found['problem'] ) {
+			$this->install_official_rclone( $found );
+		}
+		flock( $lock, LOCK_UN );
+		fclose( $lock );
+	}
+
+	/**
+	 * The rclone at $bin (PATH lookup for a bare name): path, `rclone version` string, owning package manager, and
+	 * why EE won't use it ('' when it is an official stable build at RCLONE_MIN_VERSION or newer).
+	 *
+	 * @param string $bin
+	 *
+	 * @return array
+	 */
+	private function inspect_rclone( $bin = 'rclone' ) {
+		$path = trim( EE::launch( 'command -v ' . escapeshellarg( $bin ) )->stdout );
+		if ( '' === $path ) {
+			return [
+				'path'    => '',
+				'version' => '',
+				'owner'   => '',
+				'problem' => 'is not installed',
+			];
+		}
+
+		$first_line = strtok( EE::launch( escapeshellarg( $path ) . ' version' )->stdout, "\n" );
+		$version    = preg_match( '/^rclone (v\S+)/', (string) $first_line, $m ) ? $m[1] : '';
+		$owner      = $this->rclone_package_owner( $path );
+
+		if ( ! preg_match( '/^v(\d+\.\d+\.\d+)/', $version, $m ) ) {
+			$problem = 'reports no version';
+		} elseif ( '-DEV' === substr( $version, -4 ) ) {
+			$problem = sprintf( '%s is a distro build', $version );
+		} elseif ( '' !== $owner ) {
+			$problem = sprintf( '%s is installed by %s', $version, $owner );
+		} elseif ( "v$m[1]" !== $version ) {
+			$problem = sprintf( '%s is not a stable release', $version );
+		} elseif ( version_compare( $m[1], self::RCLONE_MIN_VERSION, '<' ) ) {
+			$problem = sprintf( '%s is older than v%s', $version, self::RCLONE_MIN_VERSION );
+		} else {
+			$problem = '';
+		}
+
+		return compact( 'path', 'version', 'owner', 'problem' );
+	}
+
+	/**
+	 * @param string $path
+	 *
+	 * @return string 'dpkg', 'rpm', 'snap' or '' for a binary no package manager owns.
+	 */
+	private function rclone_package_owner( $path ) {
+		if ( 0 === strpos( $path, '/snap/' ) ) {
+			return 'snap';
+		}
+		$real = escapeshellarg( realpath( $path ) ?: $path );
+		if ( EE::exec( "dpkg -S $real" ) ) {
+			return 'dpkg';
+		}
+
+		return EE::exec( "rpm -qf $real" ) ? 'rpm' : '';
+	}
+
+	/**
+	 * Remove a distro rclone and run the official installer, then confirm the rclone first in PATH is usable.
+	 *
+	 * @param array $found inspect_rclone() result for the current rclone.
+	 */
+	private function install_official_rclone( array $found ) {
+		$old      = '' === $found['path'] ? '' : $this->rclone_config_file( $found['path'] );
+		$target   = $this->rclone_config_target( $found, $old );
+		$expected = '' !== $target ? $target : $old;
+		$this->check_no_config_beside_official_rclone( $found, $old );
+
+		// Fetch the script before removing anything, so a host that can't reach rclone.org keeps the rclone it has.
+		$script = tempnam( sys_get_temp_dir(), 'ee-rclone-install' );
+		$fetch  = EE::launch( sprintf( 'curl -fsSL --max-time 60 %s -o %s', self::RCLONE_INSTALLER, escapeshellarg( $script ) ) );
+		if ( $fetch->return_code ) {
+			unlink( $script );
+			$this->rclone_install_failed( $found, sprintf( 'Could not download the installer (%s).', trim( $fetch->stderr ) ) );
+		}
+
+		// install.sh unpacks the release zip with unzip.
+		$this->check_and_install( 'unzip', 'unzip' );
+
+		// install.sh downloads the release only after the package is gone; keep a copy to put back if that fails.
+		$copy = '';
+		if ( in_array( $found['owner'], [ 'dpkg', 'rpm' ], true ) ) {
+			$copy = tempnam( sys_get_temp_dir(), 'ee-rclone-old' );
+			if ( EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $found['path'] ), escapeshellarg( $copy ) ) )->return_code ) {
+				unlink( $copy );
+				unlink( $script );
+				$this->rclone_install_failed( $found, sprintf( 'Could not keep a copy of %s.', $found['path'] ) );
+			}
+		}
+
+		// `snap remove` deletes the config the snap keeps in its own home.
+		$snap_config = 'snap' === $found['owner'] && '' !== $target;
+		if ( $snap_config ) {
+			$this->copy_rclone_config( $old, $target );
+			EE::log( sprintf( 'Copied the rclone config %s to %s, where the official rclone reads it.', $old, $target ) );
+		}
+
+		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
+		$owners = array_filter( array_unique( [ $found['owner'], $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['owner'] ] ) );
+		foreach ( $owners as $owner ) {
+			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $owner ] )->return_code ) {
+				unlink( $script );
+				// While the snap keeps its config, the copy would only block the re-run as an existing default config.
+				if ( $snap_config && is_file( $old ) ) {
+					unlink( $target );
+				}
+				$this->restore_packaged_rclone( $found, $copy );
+				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $owner ) );
+			}
+		}
+
+		// Exit codes can't be trusted (3 means already up to date); the re-check below decides.
+		$install = EE::launch( sprintf( 'timeout -k 10 %d bash %s', self::RCLONE_INSTALL_TIMEOUT, escapeshellarg( $script ) ) );
+		unlink( $script );
+		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
+		$moved       = $official_ok && '' !== $target && ! $snap_config;
+		if ( $moved ) {
+			$this->move_rclone_config( $old, $target );
+		}
+		$after = $this->inspect_rclone();
+
+		// An older unpackaged copy earlier in PATH (e.g. /usr/local/bin) still shadows the new official build.
+		$shadowed = '' !== $after['problem'] && '' === $after['owner'] && self::RCLONE_OFFICIAL_PATH !== $after['path'];
+		if ( $shadowed && $official_ok ) {
+			EE::launch( 'rm -f ' . escapeshellarg( $after['path'] ) );
+			$after = $this->inspect_rclone();
+		}
+
+		if ( '' !== $after['problem'] ) {
+			$output = trim( $install->stderr ?: $install->stdout );
+			if ( 124 === $install->return_code ) {
+				$output = sprintf( 'the installer timed out after %d seconds', self::RCLONE_INSTALL_TIMEOUT );
+			}
+			$this->restore_packaged_rclone( $found, $copy );
+			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
+		}
+		if ( '' !== $copy ) {
+			unlink( $copy );
+		}
+
+		// Same-named remotes in another file may point elsewhere, so only the same file keeps backups where they were.
+		$new = $this->rclone_config_file( $after['path'] );
+		if ( '' !== $old && $new !== $expected ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %1$s read %2$s, but the official rclone reads %3$s. Copy the remotes you need into %3$s, then re-run.',
+				$found['version'],
+				$expected,
+				'' !== $new ? $new : 'no config file'
+			) );
+		}
+
+		$was = '' === $found['path'] ? 'not installed' : $found['version'];
+		EE::log( sprintf( 'Installed the official rclone %s (was %s).', $after['version'], $was ?: 'an unknown version' ) );
+	}
+
+	/**
+	 * Put the copy of a removed package's rclone back when nothing replaced it, so the host keeps a working rclone.
+	 *
+	 * @param array  $found inspect_rclone() result for the packaged rclone.
+	 * @param string $copy  Its copy, or '' when none was kept.
+	 */
+	private function restore_packaged_rclone( array $found, $copy ) {
+		if ( '' === $copy ) {
+			return;
+		}
+		$missing = '' === $this->inspect_rclone( $found['path'] )['path'];
+		if ( $missing && ! EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $copy ), escapeshellarg( $found['path'] ) ) )->return_code ) {
+			EE::log( sprintf( 'Put rclone %s back at %s.', $found['version'], $found['path'] ) );
+		}
+		unlink( $copy );
+	}
+
+	/**
+	 * @param string $path
+	 *
+	 * @return string The config file the rclone at $path reads; '' when it names none.
+	 */
+	private function rclone_config_file( $path ) {
+		$lines = explode( "\n", trim( EE::launch( escapeshellarg( $path ) . ' config file' )->stdout ) );
+		$file  = end( $lines );
+
+		return '/' === substr( $file, 0, 1 ) ? $file : '';
+	}
+
+	/**
+	 * Stop while nothing is changed when a config beside /usr/bin/rclone would be read instead of the one in use.
+	 *
+	 * @param array  $found inspect_rclone() result.
+	 * @param string $old   Config file of the replaced rclone; '' when it names none.
+	 */
+	private function check_no_config_beside_official_rclone( array $found, $old ) {
+		$beside = dirname( self::RCLONE_OFFICIAL_PATH ) . '/rclone.conf';
+		if ( '' === $old || getenv( 'RCLONE_CONFIG' ) || $beside === $old || ! file_exists( $beside ) ) {
+			return;
+		}
+		$this->rclone_config_failed( sprintf(
+			'rclone %1$s reads %2$s, but the official rclone would read %3$s beside it instead. '
+			. 'Move the remotes you need from %3$s into %2$s and delete %3$s, then re-run.',
+			$found['version'],
+			$old,
+			$beside
+		) );
+	}
+
+	/**
+	 * Where the official build will look for a config the replaced rclone reads from beside its binary (portable mode)
+	 * or from inside its snap, or '' when nothing has to move. Stops while nothing is changed when it can't move safely.
+	 *
+	 * @param array  $found inspect_rclone() result.
+	 * @param string $old   rclone_config_file() of the replaced binary.
+	 *
+	 * @return string
+	 */
+	private function rclone_config_target( array $found, $old ) {
+		// rclone looks beside its resolved executable, so a config beside /usr/bin/rclone stays in use.
+		$dir      = dirname( realpath( $found['path'] ) ?: $found['path'] );
+		$portable = "$dir/rclone.conf" === $old && dirname( self::RCLONE_OFFICIAL_PATH ) !== $dir;
+		$snap     = 'snap' === $found['owner'] && is_file( $old );
+		if ( ! $old || getenv( 'RCLONE_CONFIG' ) || ! ( $portable || $snap ) ) {
+			return '';
+		}
+
+		$config_home = getenv( 'XDG_CONFIG_HOME' );
+		if ( ! $config_home && getenv( 'HOME' ) ) {
+			$config_home = getenv( 'HOME' ) . '/.config';
+		}
+		// Without HOME rclone falls back to the passwd home, which EE would have to guess.
+		if ( ! $config_home ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %s reads %s, and HOME is not set to tell where the official rclone will look. Set HOME, then re-run.',
+				$found['version'],
+				$old
+			) );
+		}
+		// rclone prints its config path cleaned, so a trailing '/' in HOME must not leave '//' to compare.
+		$target = preg_replace( '#/+#', '/', $config_home . '/rclone/rclone.conf' );
+		if ( $target === $old ) {
+			return '';
+		}
+		if ( file_exists( $target ) ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %1$s reads %2$s, where the official rclone will not look, and %3$s exists. '
+				. 'Merge the remotes of %2$s into %3$s, delete %2$s, then re-run.',
+				$found['version'],
+				$old,
+				$target
+			) );
+		}
+		// rclone expands it to the config's own directory, which changes with the move.
+		if ( false !== strpos( file_get_contents( $old ), 'RCLONE_CONFIG_DIR' ) ) {
+			$this->rclone_config_failed( sprintf(
+				'rclone %1$s reads %2$s, which names files by RCLONE_CONFIG_DIR, and the official rclone will read it from %3$s. '
+				. 'Replace RCLONE_CONFIG_DIR in %2$s with absolute paths, then re-run.',
+				$found['version'],
+				$old,
+				$target
+			) );
+		}
+
+		return $target;
+	}
+
+	/**
+	 * @param string $from
+	 * @param string $to Must not exist yet.
+	 */
+	private function move_rclone_config( $from, $to ) {
+		$this->copy_rclone_config( $from, $to );
+		unlink( $from );
+		EE::log( sprintf( 'Moved the rclone config %s to %s, where the official rclone reads it.', $from, $to ) );
+	}
+
+	/**
+	 * @param string $from
+	 * @param string $to Must not exist yet.
+	 */
+	private function copy_rclone_config( $from, $to ) {
+		$this->fs->mkdir( dirname( $to ) );
+		chmod( dirname( $to ), 0700 );
+		if ( ! $this->copy_to_new_file( $from, $to ) ) {
+			$this->rclone_config_failed( sprintf( 'Could not move the rclone config %s to %s. Move it there, then re-run.', $from, $to ) );
+		}
+		chmod( $to, 0600 );
+	}
+
+	/**
+	 * @param string $message
+	 */
+	private function rclone_config_failed( $message ) {
+		$this->capture_error( $message, self::ERROR_TYPE_CONFIG, 2001 );
+		EE::error( $message );
+	}
+
+	/**
+	 * @param array  $found  inspect_rclone() result.
+	 * @param string $reason Why the official build could not be installed.
+	 */
+	private function rclone_install_failed( array $found, $reason ) {
+		$message = sprintf( 'rclone %s, and the official build could not be installed. %s', $found['problem'], $reason );
+		$this->capture_error( $message, self::ERROR_TYPE_CONFIG, 2001 );
+		EE::error( sprintf( '%s Install it with `%s` (remove a distro rclone package first), then re-run.', $message, self::RCLONE_INSTALL_CMD ) );
 	}
 
 	private function pre_backup_restore_checks() {
@@ -2558,9 +2887,7 @@ DEALLOCATE PREPARE ee_stmt;
 			} else {
 				$status = EE::exec( 'apt-get --version' );
 				if ( $status ) {
-					// Backups run unattended (cron, EasyEngine Dashboard): no debconf, conffile or needrestart prompt may wait for an
-					// answer, and needrestart must not restart services such as Docker in the middle of one (BKP-3).
-					$apt = 'DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold';
+					$apt = self::APT_GET;
 					EE::exec( "$apt update < /dev/null" );
 					EE::exec( "$apt install -y $name < /dev/null" );
 					if ( ! EE::exec( "command -v $command" ) ) {
@@ -2588,9 +2915,12 @@ DEALLOCATE PREPARE ee_stmt;
 	 * replaces app/; the lock goes with the process. Shared: php-compat holds it exclusive, so it can tell a restore from a check.
 	 */
 	private function hold_scan_lock() {
-		$message = sprintf( 'A php-compat check, `ee site php-compat %1$s --cancel` or `ee site delete %1$s` holds the site\'s lock (a check reads the files a restore replaces). Wait for it to finish or stop a check with `ee site php-compat %1$s --cancel`, then run the restore again.', $this->site_data['site_url'] );
+		$holders = 'A php-compat check or estimate, `ee site php-compat %1$s --cancel` or `ee site delete %1$s`';
+		$why     = 'holds the site\'s lock (a check reads the files a restore replaces)';
+		$next    = 'Wait for it to finish or stop it with `ee site php-compat %1$s --cancel`, then run the restore again.';
+		$message = sprintf( "$holders $why. $next", $this->site_data['site_url'] );
 		$handle  = @fopen( $this->site_data['site_fs_path'], 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- handled below.
-		// A --cancel or an estimate's probe holds it only for a moment: try for a few seconds before refusing.
+		// A --cancel holds it only for a moment: try for a few seconds before refusing.
 		$locked = false;
 		for ( $try = 0; false !== $handle && $try < 30; $try++ ) {
 			if ( $try ) {
@@ -2603,10 +2933,6 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 		if ( $locked ) {
 			$this->scan_lock = $handle;
-			// After taking the lock: an estimate takes its own first, then looks for a restore.
-			if ( Site_PHP_Compat::estimate_running( $this->site_data['site_url'] ) ) {
-				EE::error( sprintf( 'A php-compat estimate of %s is running and reads the files a restore replaces. Wait for it to finish (about two minutes at most), then run the restore again.', $this->site_data['site_url'] ) );
-			}
 
 			return;
 		}
@@ -3257,20 +3583,6 @@ DEALLOCATE PREPARE ee_stmt;
 		return intval( EE::launch( $command )->stdout );
 	}
 
-	/**
-	 * Installed rclone version as a dotted string (e.g. "1.66.0"), or '' if it
-	 * cannot be determined. Used to gate download flags that older rclone lacks.
-	 *
-	 * @return string
-	 */
-	private function get_rclone_version() {
-		// `rclone version` prints e.g. "rclone v1.66.0" on its first line.
-		$output  = EE::launch( "rclone version | head -n1 | awk '{print $2}'" )->stdout;
-		$version = ltrim( trim( $output ), 'v' );
-
-		return preg_match( '/^[0-9]+\.[0-9]+/', $version ) ? $version : '';
-	}
-
 	private function rclone_download( $path ) {
 		$cpu_cores     = intval( EE::launch( 'nproc' )->stdout );
 		$available_ram = $this->get_available_ram_mb();
@@ -3318,23 +3630,11 @@ DEALLOCATE PREPARE ee_stmt;
 		$mt_streams    = max( 1, min( $cpu_cores * 2, 32, intval( floor( $stream_budget / $per_stream_mem ) ) ) );
 		$buffer_size   = $buffer_mb . 'M';
 
-		// --multi-thread-write-buffer-size and --multi-thread-chunk-size were added
-		// after the original multi-thread support; older rclone aborts on unknown
-		// flags, so only pass them when the installed rclone is new enough. The
-		// budget above already assumes their defaults, so gating them out changes
-		// only which knobs reach rclone, not the computed footprint.
-		$rclone_version = $this->get_rclone_version();
-		$mt_flags       = sprintf( '--multi-thread-streams %d', $mt_streams );
-		if ( $rclone_version && version_compare( $rclone_version, self::RCLONE_MIN_VERSION_MT_WRITE_BUFFER, '>=' ) ) {
-			$mt_flags .= sprintf( ' --multi-thread-write-buffer-size %dKi', $mt_write_buffer );
-		}
-		if ( $rclone_version && version_compare( $rclone_version, self::RCLONE_MIN_VERSION_MT_CHUNK_SIZE, '>=' ) ) {
-			$mt_flags .= sprintf( ' --multi-thread-chunk-size %dM', $mt_chunk_size );
-		}
+		$mt_flags = sprintf( '--multi-thread-streams %d --multi-thread-write-buffer-size %dKi', $mt_streams, $mt_write_buffer );
+		$mt_flags .= sprintf( ' --multi-thread-chunk-size %dM', $mt_chunk_size );
 
 		EE::debug( sprintf(
-			'rclone download tuning: rclone=%s available_ram=%dMB budget=%dMB transfers=%d buffer-size=%s multi-thread-streams=%d mt-write-buffer=%dKi mt-chunk-size=%dM (est. peak ~%dMB)',
-			$rclone_version ?: 'unknown',
+			'rclone download tuning: available_ram=%dMB budget=%dMB transfers=%d buffer-size=%s multi-thread-streams=%d mt-write-buffer=%dKi mt-chunk-size=%dM (est. peak ~%dMB)',
 			$available_ram,
 			$budget,
 			$transfers,
@@ -3417,12 +3717,21 @@ DEALLOCATE PREPARE ee_stmt;
 				4001
 			);
 			// The data itself is incomplete, so this run's dir is no backup. Best effort; whatever stays (e.g. after a kill) is
-			// skipped as incomplete and pruned by a later backup.
+			// skipped as incomplete, and a later backup prunes it unless it holds the site archive.
 			$this->purge_remote_backup( $this->get_remote_path() );
 			EE::error( 'Error uploading backup to remote storage. ' . trim( $output->stderr ) );
 		}
 
-		$output = EE::launch( sprintf( 'rclone copyto %s %s', escapeshellarg( $path . '/metadata.json' ), escapeshellarg( $this->get_remote_path() . '/metadata.json' ) ) );
+		// `rclone copy --include` below exits 0 when nothing matches (--error-on-no-transfer needs rclone 1.52).
+		if ( ! is_file( $path . '/metadata.json' ) ) {
+			$message = sprintf( 'Backup files were uploaded to %s and kept, but the local metadata.json is missing.', $this->get_remote_path() );
+			$this->capture_error( $message, self::ERROR_TYPE_FILESYSTEM, 3006 );
+			EE::error( $message );
+		}
+
+		// Not `copyto`: for a single new file rclone sends S3 CreateBucket first, which bucket-scoped keys are denied.
+		$command = sprintf( 'rclone copy --include /metadata.json %s %s', escapeshellarg( $path ), escapeshellarg( $this->get_remote_path() ) );
+		$output  = EE::launch( $command );
 		if ( $output->return_code ) {
 			// All data arrived and only metadata.json failed: keep the uploaded files, never delete them here.
 			$message = sprintf( 'Backup files were uploaded to %s, but metadata.json could not be uploaded; the uploaded files were kept.', $this->get_remote_path() );
@@ -3551,7 +3860,13 @@ DEALLOCATE PREPARE ee_stmt;
 			} elseif ( strcmp( $id, $current ) < 0 ) {
 				// Interrupted uploads don't count as backups (BKP-20). Only older ones go: a newer one can be another run's
 				// upload in progress, since the site lock is released before the EasyEngine Dashboard callback.
-				$incomplete[] = $id;
+				if ( $this->is_complete_backup( $tree['files'][ $id ], false ) ) {
+					// The site archive is there, so this can be a full backup whose metadata.json upload failed: never delete it here.
+					$warning = 'Kept backup %s, not counted toward no-of-backups: it has the site archive but no metadata.json, so list and restore skip it.';
+					EE::warning( sprintf( $warning, $id ) );
+				} else {
+					$incomplete[] = $id;
+				}
 			}
 		}
 		rsort( $backups );

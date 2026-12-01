@@ -48,14 +48,14 @@ Feature: Check the PHP compatibility of a site's code
   Scenario: A WordPress site's verdict covers what was checked, and core by its version
     Given the compat-scanner image is available
     And the site "bh-site-command-193.test" exists, created with "--type=wp"
-    # Pinned to a branch in the check's table, whatever WordPress the site got.
-    When I run 'sed -i "s#^.wp_version = .*#\$wp_version = \"6.8.3\";#" {SITES_DIR}/bh-site-command-193.test/app/htdocs/wp-includes/version.php'
+    # Pinned to a branch in the check's table, whatever WordPress the site got; quoted as WordPress writes it.
+    When I run 'sed -i "s#^.wp_version = .*#\$wp_version = \x276.8.3\x27;#" {SITES_DIR}/bh-site-command-193.test/app/htdocs/wp-includes/version.php'
     Then the command should succeed
     When I run 'bin/ee site php-compat bh-site-command-193.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "wordpress.supports" in STDOUT should be "true"
-    And the JSON field "checked.dir" in STDOUT should contain "bh-site-command-193.test/app/htdocs"
+    And the JSON field "checked.dir" in STDOUT should contain "bh-site-command-193.test/app"
     And the JSON field "wordpress.core_files_checked" in STDOUT should be "false"
     And STDOUT should not contain "only its version is checked"
     When I run 'bin/ee site php-compat bh-site-command-193.test --php=8.4'
@@ -63,7 +63,7 @@ Feature: Check the PHP compatibility of a site's code
     And STDOUT should not contain "Safe to upgrade"
     And STDOUT should contain "WordPress core files (only its version is checked)"
     # A WordPress too old for the target is never fine, whatever the scan finds.
-    When I run 'sed -i "s#^.wp_version = .*#\$wp_version = \"6.1.1\";#" {SITES_DIR}/bh-site-command-193.test/app/htdocs/wp-includes/version.php'
+    When I run 'sed -i "s#^.wp_version = .*#\$wp_version = \x276.1.1\x27;#" {SITES_DIR}/bh-site-command-193.test/app/htdocs/wp-includes/version.php'
     Then the command should succeed
     When I run 'bin/ee site php-compat bh-site-command-193.test --php=8.4 --format=json --output={TMP}/report-193.json'
     Then the command should succeed
@@ -111,10 +111,45 @@ Feature: Check the PHP compatibility of a site's code
     And I make everything under "{SITES_DIR}/bh-site-command-184.test/app/htdocs/clean" readable by everyone
     When I run 'bin/ee site php-compat bh-site-command-184.test --php=8.4'
     Then the command should succeed
-    And STDOUT should match "/^No PHP 8\.4 (problems|errors) found in the \d+ files? checked in bh-site-command-184\.test \(all PHP in [^)]+\/app\/htdocs\)\.( \d+ warnings?\.)?\n/"
+    And STDOUT should match "/^No PHP 8\.4 (problems|errors) found in the \d+ files? checked in bh-site-command-184\.test \(all PHP in [^)]+\/app\)\.( \d+ warnings?\.)?\n/"
     And STDOUT should not contain "Safe to upgrade"
     And STDOUT should not contain "WordPress core"
     And STDOUT should match "/\nThis is static analysis with PHPCompatibility [^\n]+\. Its coverage isn't complete and it can't see breakage that only shows at runtime\.\n$/"
+
+  # Off, PHP prints the template as text; on, it runs each(), which PHP 8.0 removed.
+  Scenario: short_open_tag from the site's PHP config decides whether short-tag code is checked
+    Given the compat-scanner image is available
+    And the site "bh-site-command-197.test" exists, created with "--type=php"
+    And I write "<?php\ninclude __DIR__ . '/views/list.tpl';\n" to the file "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot/index.php"
+    And I write "<html>\n<? $a = [ 1 ]; each( $a ); ?>\n" to the file "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot/views/list.tpl"
+    And I make everything under "{SITES_DIR}/bh-site-command-197.test/app/htdocs/sot" readable by everyone
+    And I write "short_open_tag = Off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
+    When I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should be "true"
+    When I write "short_open_tag = On\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    # PHP CLI (wp-cli, cron) reads no pool, so the ini On holds over a pool's php_admin_flag off.
+    When I write "[www]\nphp_admin_flag[short_open_tag] = off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json --output={TMP}/sot-pool-off.json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And the JSON field "files_not_checked" in STDOUT should be "1"
+    And the file "{TMP}/sot-pool-off.json" should contain ""file":"views/list.tpl","reason":"php_tag""
+    # With the ini Off, a pool's php_admin_flag on decides.
+    When I write "short_open_tag = Off\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php/conf.d/zz-short-tags.ini"
+    And I write "[www]\nphp_admin_flag[short_open_tag] = on\n" to the file "{SITES_DIR}/bh-site-command-197.test/config/php/php-fpm.d/zz-short-tags.conf"
+    And I run 'bin/ee site php-compat bh-site-command-197.test --php=8.4 --format=json --output={TMP}/sot-pool-on.json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And the JSON field "files_not_checked" in STDOUT should be "1"
+    And the file "{TMP}/sot-pool-on.json" should contain ""file":"views/list.tpl","reason":"php_tag""
 
   Scenario: --output writes a root-owned 0600 report that matches the summary
     Given the compat-scanner image is available
@@ -168,6 +203,22 @@ Feature: Check the PHP compatibility of a site's code
     And /dev/null should still be the null device
     And the symlink "{TMP}/null-link" should exist
     And the docker container "ee-php-compat-bh-site-command-181.test" should not exist
+    # Anyone could swap entries in a world-writable directory without the sticky bit.
+    When I run 'mkdir -p {TMP}/open && chmod 0777 {TMP}/open'
+    And I run 'bin/ee site php-compat bh-site-command-181.test --php=8.4 --output={TMP}/open/r.json'
+    Then the command should fail
+    And STDERR should contain "--output can't be in a directory everyone can write unless it is sticky like /tmp: {TMP}/open"
+
+  Scenario: --output may be a directory another user owns
+    Given the compat-scanner image is available
+    And the site "bh-site-command-181.test" exists, created with "--type=php"
+    And I write "<?php\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-181.test/app/htdocs/legacy/legacy.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-181.test/app/htdocs/legacy" readable by everyone
+    When I run 'mkdir -p {TMP}/home-u && chown 1000:1000 {TMP}/home-u && chmod 0755 {TMP}/home-u'
+    And I run 'bin/ee site php-compat bh-site-command-181.test --php=8.4 --format=json --output={TMP}/home-u/r.json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the file "{TMP}/home-u/r.json" should be owned by uid 0 with mode 0600
 
   @wp
   Scenario: A --public-dir site whose record lost its public dir is checked where nginx serves it, from inside the site directory
@@ -184,6 +235,9 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "site" in STDOUT should be "bh-site-command-185.test"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should contain "EE's record of bh-site-command-185.test has /var/www/htdocs as its public directory, but nginx serves /var/www/htdocs/current"
+    # EE's own admin-tools.conf and the stock nginx files leave nginx's root sure.
+    And STDERR should not contain "Couldn't read config/nginx/"
+    And STDERR should not contain "can lead into another release"
     When I run 'cd {SITES_DIR}/bh-site-command-185.test/app/htdocs && {EE} site php-compat --php=8.4 --estimate --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
@@ -205,6 +259,48 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
     And STDERR should not contain "nginx serves"
+    And STDERR should not contain "Couldn't read config/nginx/"
+    # A root nginx fills in at run time below current: the record's public directory is used, with a warning.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/current/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
+    # Into a releases/ folder, nginx may serve an old release: none is left out.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    # A variable above current may lead nginx into any release too.
+    When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+
+  @wp
+  Scenario: An nginx include of a file outside config/nginx/ checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-198.test" exists, created with "--type=wp --public-dir=current"
+    # A release layout: current links to releases/2, releases/1 is an old release with an error.
+    When I run 'cd {SITES_DIR}/bh-site-command-198.test/app/htdocs && mkdir releases && mv current releases/2 && cp -a releases/2 releases/1 && ln -s /var/www/htdocs/releases/2 current'
+    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n * Version: 1.0\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1/wp-content/plugins/compat-fixture/compat-fixture.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1/wp-content/plugins/compat-fixture" readable by everyone
+    And I run 'bin/ee site php-compat bh-site-command-198.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "errors" in STDOUT should be "0"
+    And the JSON field "checked.excluded_old_releases.0" in STDOUT should be "{SITES_DIR}/bh-site-command-198.test/app/htdocs/releases/1"
+    And STDERR should not contain "can lead into another release"
+    # nginx reads this file from /var/www, so it may route PHP into any release.
+    When I write "# routes\n" to the file "{SITES_DIR}/bh-site-command-198.test/app/site-routing.conf"
+    And I write "include /var/www/site-routing.conf;\n" to the file "{SITES_DIR}/bh-site-command-198.test/config/nginx/custom/user.conf"
+    And I run 'bin/ee site php-compat bh-site-command-198.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "errors" in STDOUT should be "1"
+    And the JSON field "checked.excluded_old_releases" in STDOUT should be "[]"
+    And STDERR should contain "The nginx or PHP config of bh-site-command-198.test has a path that can lead into another release, so every release is checked."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
     Given the compat-scanner image is available
@@ -219,23 +315,35 @@ Feature: Check the PHP compatibility of a site's code
     And STDERR should contain "but nginx serves /var/www/htdocs/public"
 
   @wp
-  Scenario: A WP_CONTENT_DIR the check can't follow gives no verdict
-    Given the site "bh-site-command-188.test" exists, created with "--type=wp"
-    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/htdocs/content/plugins/compat-fixture/compat-fixture.php"
-    # Before wp-settings.php is loaded, where WordPress reads it.
-    When I run 'sed -i "s#^require_once ABSPATH#define( \"WP_CONTENT_DIR\", __DIR__ . \"/htdocs/content\" );\nrequire_once ABSPATH#" {SITES_DIR}/bh-site-command-188.test/app/wp-config.php'
+  Scenario: A WP_CONTENT_DIR outside the WordPress directory is scanned, and PHP beside it too
+    Given the compat-scanner image is available
+    And the site "bh-site-command-188.test" exists, created with "--type=wp"
+    And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n */\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/content/plugins/compat-fixture/compat-fixture.php"
+    And I write "<?php\n$f = create_function( '', 'return 1;' );\n" to the file "{SITES_DIR}/bh-site-command-188.test/app/adminer.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-188.test/app/content" readable by everyone
+    And I make everything under "{SITES_DIR}/bh-site-command-188.test/app/adminer.php" readable by everyone
+    # app/content, beside app/htdocs; defined before wp-settings.php is loaded, where WordPress reads it.
+    When I run 'sed -i "s#^require_once ABSPATH#define( \"WP_CONTENT_DIR\", __DIR__ . \"/content\" );\nrequire_once ABSPATH#" {SITES_DIR}/bh-site-command-188.test/app/wp-config.php'
     Then the command should succeed
-    And the file "{SITES_DIR}/bh-site-command-188.test/app/wp-config.php" should contain "/htdocs/content"
-    When I run 'bin/ee site php-compat bh-site-command-188.test --php=8.4 --format=json'
+    When I run 'bin/ee site php-compat bh-site-command-188.test --php=8.4 --format=json --output={TMP}/188.json'
     Then the command should succeed
-    And the JSON field "status" in STDOUT should be "tool_error"
-    And the JSON field "safe_to_upgrade" in STDOUT should be null
-    And the JSON field "detail" in STDOUT should contain "{SITES_DIR}/bh-site-command-188.test/app/wp-config.php sets WP_CONTENT_DIR to {SITES_DIR}/bh-site-command-188.test/app/htdocs/content"
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And the file "{TMP}/188.json" should contain ""file":"adminer.php""
+    And the file "{TMP}/188.json" should contain ""file":"plugins/compat-fixture/compat-fixture.php""
+    And the JSON field "checked.dir" in STDOUT should be "{SITES_DIR}/bh-site-command-188.test/app"
     And the docker container "ee-php-compat-bh-site-command-188.test" should not exist
-    When I run 'bin/ee site php-compat bh-site-command-188.test --php=8.4'
+
+  @wp
+  Scenario: A large geo file in the site's nginx config doesn't stop the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-195.test" exists, created with "--type=wp"
+    When I run 'awk "BEGIN { print \"geo \$banned {\"; for ( i = 0; i < 90000; i++ ) printf \"\t10.%d.%d.%d 1;\n\", i % 250, int( i / 250 ) % 250, i % 200; print \"}\" }" > {SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf'
+    Then the file "{SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf" should contain "geo $banned {"
+    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4 --format=json'
     Then the command should succeed
-    And STDOUT should match "/^The check of bh-site-command-188\.test for PHP 8\.4 didn't finish: \S+\/app\/wp-config\.php sets WP_CONTENT_DIR to /"
-    And STDOUT should not contain "Safe to upgrade"
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "wordpress.supports" in STDOUT should be "true"
 
   @wp
   Scenario: With nothing to check the message names the directory checked, and a release layout under htdocs is found
@@ -245,7 +353,7 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'mkdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/* {SITES_DIR}/bh-site-command-189.test/app/wp-config.php {SITES_DIR}/bh-site-command-189.test/off/'
     And I run 'cd {SITES_DIR}/bh-site-command-189.test && {EE} site php-compat --php=8.4'
     Then the command should succeed
-    And STDOUT should contain "No PHP code found to check in bh-site-command-189.test. Looked in {SITES_DIR}/bh-site-command-189.test/app/htdocs: its PHP code except WordPress core, uploads, caches and other skipped directories. The check follows the directory nginx serves (root in {SITES_DIR}/bh-site-command-189.test/config/nginx/conf.d/main.conf)"
+    And STDOUT should contain "No PHP code found to check in bh-site-command-189.test. Looked for PHP in {SITES_DIR}/bh-site-command-189.test/app, except WordPress core and old releases nginx doesn't serve."
     When I run 'mv {SITES_DIR}/bh-site-command-189.test/off/* {SITES_DIR}/bh-site-command-189.test/app/htdocs/ && rmdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content-off'
     # A CI/CD deploy: WordPress and its wp-config.php in releases/1, current links to it, wp-cli.yml points there, the record still says htdocs.
     When I run 'cd {SITES_DIR}/bh-site-command-189.test/app/htdocs && mkdir -p releases/1 && for f in *; do [ "$f" = releases ] || mv "$f" releases/1/; done && mv releases/1/wp-content-off releases/1/wp-content && ln -s /var/www/htdocs/releases/1 current && printf "path: current/\n" > wp-cli.yml'
@@ -273,7 +381,11 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'bin/ee site php-compat bh-site-command-191.test --php=8.4 --estimate --format=json'
     Then the command should succeed
     When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4 --format=json' in the background
-    And I wait up to 120 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-191.test | grep -qx true" succeeds
+    # Paused, the scan can't finish before the delete stops it: Docker still reports a paused container as running.
+    And I wait up to 120 seconds until the command "docker pause ee-php-compat-bh-site-command-191.test" succeeds
+    # Lock files site-command v3.11 left behind, which delete removes too.
+    And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.estimate-lock/bh-site-command-191.test"
+    And I write "" to the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel-lock/bh-site-command-191.test"
     And I run 'bin/ee site delete bh-site-command-191.test --yes'
     Then the command should succeed
     And the site "bh-site-command-191.test" should not exist
@@ -282,9 +394,10 @@ Feature: Check the PHP compatibility of a site's code
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.estimate-lock/bh-site-command-191.test" should not exist
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel-lock/bh-site-command-191.test" should not exist
     And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel/bh-site-command-191.test" should not exist
+    And the file "{EE_ROOT_DIR}/tmp/php-compat/.cancel/bh-site-command-191.test.taken" should not exist
+    And STDERR should contain "Stopped the running php-compat check of bh-site-command-191.test; the delete goes on."
     When I wait up to 120 seconds for the background command to finish
-    # Stopped by the delete, or done just before it.
-    Then STDOUT should match "/"status":"(cancelled|ok)"/"
+    Then the JSON field "status" in STDOUT should be "cancelled"
 
   Scenario: A hangup doesn't stop a running check
     Given the compat-scanner image is available
@@ -320,8 +433,60 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'bin/ee site disable bh-site-command-190.test'
     And I run 'bin/ee site php-compat bh-site-command-190.test --php=8.4 --format=json'
     Then the command should succeed
-    And the JSON field "status" in STDOUT should be "tool_error"
-    And the JSON field "detail" in STDOUT should contain "user-docker-compose/mount.yml may change the site's php service, which this check can only see while the site runs"
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And STDOUT should contain "{"type":"other","slug":"","branch":null,"file":"php container mounts","reason":"unreadable"}"
+
+  @wp
+  Scenario: A user compose file with env and a mount outside /var/www gets a verdict, and the mount is searched
+    Given the compat-scanner image is available
+    And the site "bh-site-command-194.test" exists, created with "--type=wp"
+    And I write "<?php\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-194.test/shared/lib/x.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-194.test/shared" readable by everyone
+    And I write "services:\n  php:\n    environment:\n      - TZ=Europe/Berlin\n      - WP_ENV=production\n    volumes:\n      - ./shared:/srv/shared\n      - /etc/localtime:/etc/localtime:ro\n" to the file "{SITES_DIR}/bh-site-command-194.test/user-docker-compose/extra.yml"
+    When I run 'bin/ee site enable bh-site-command-194.test --refresh --force'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-194.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDOUT should not contain "/etc/localtime"
+    When I run 'bin/ee site php-compat bh-site-command-194.test --php=8.4'
+    Then the command should succeed
+    And STDOUT should contain "/srv/shared"
+    And STDOUT should contain "    PHPCompatibility.FunctionUse.RemovedFunctions.eachDeprecatedRemoved"
+
+  @wp
+  Scenario: PHP config, extra groups and another group a user compose file gives the php container make the verdict "can't confirm"
+    Given the compat-scanner image is available
+    And the site "bh-site-command-196.test" exists, created with "--type=wp"
+    # The site's own php/ config copied, plus a prepend in its conf.d, mounted over /usr/local/etc/php: PHP reads that conf.d.
+    When I run 'cd {SITES_DIR}/bh-site-command-196.test && cp -a config/php/php php-own && printf "auto_prepend_file = /usr/local/etc/php/prepend.php\n" > php-own/conf.d/zz-prepend.ini && printf "<?php\n" > php-own/prepend.php && chmod -R a+rX php-own'
+    Then the command should succeed
+    And I write "services:\n  php:\n    volumes:\n      - ./php-own:/usr/local/etc/php\n" to the file "{SITES_DIR}/bh-site-command-196.test/user-docker-compose/php.yml"
+    When I run 'bin/ee site enable bh-site-command-196.test --refresh --force'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-196.test --php=8.4'
+    Then the command should succeed
+    And STDOUT should contain "Can't confirm bh-site-command-196.test is safe for PHP 8.4"
+    And STDOUT should contain "/usr/local/etc/php/prepend.php"
+    When I run 'rm {SITES_DIR}/bh-site-command-196.test/user-docker-compose/php.yml'
+    And I write "services:\n  php:\n    group_add:\n      - 4242\n" to the file "{SITES_DIR}/bh-site-command-196.test/user-docker-compose/groups.yml"
+    And I run 'bin/ee site enable bh-site-command-196.test --refresh --force'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-196.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And STDOUT should contain "{"type":"other","slug":"","branch":null,"file":"php container groups","reason":"unreadable"}"
+    When I run 'rm {SITES_DIR}/bh-site-command-196.test/user-docker-compose/groups.yml'
+    And I write "services:\n  php:\n    user: 'www-data:4242'\n" to the file "{SITES_DIR}/bh-site-command-196.test/user-docker-compose/user.yml"
+    And I run 'bin/ee site enable bh-site-command-196.test --refresh --force'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-196.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "safe_to_upgrade" in STDOUT should not be "true"
+    And STDOUT should contain "{"type":"other","slug":"","branch":null,"file":"php container groups","reason":"unreadable"}"
 
   @wp
   Scenario: WordPress in its own directory is found through the index.php nginx serves
@@ -336,18 +501,13 @@ Feature: Check the PHP compatibility of a site's code
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    # An index.php that isn't WordPress's own gives no verdict.
-    When I run 'printf "<?php\n\$d = __DIR__ . \"/wp\";\nrequire \$d . \"/wp-blog-header.php\";\n" > {SITES_DIR}/bh-site-command-192.test/app/htdocs/index.php'
+    # An index.php that names WordPress through a variable: the install is found by the scanner all the same.
+    When I run 'printf "<?php\n\$d = __DIR__ . \"/wp\";\nrequire \$d . \"/wp-blog-header.php\";\n" > {SITES_DIR}/bh-site-command-192.test/app/htdocs/index.php && printf "<?php\neach( \$a );\n" > {SITES_DIR}/bh-site-command-192.test/app/htdocs/tool.php && chmod 0644 {SITES_DIR}/bh-site-command-192.test/app/htdocs/tool.php'
     And I run 'bin/ee site php-compat bh-site-command-192.test --php=8.4 --format=json'
     Then the command should succeed
-    And the JSON field "status" in STDOUT should be "tool_error"
-    And the JSON field "detail" in STDOUT should contain "htdocs/index.php isn't WordPress's own index.php"
-    # PHP beside WordPress that the scan of htdocs/wp wouldn't read gives no verdict either.
-    When I run 'printf "<?php\ndefine( \"WP_USE_THEMES\", true );\nrequire __DIR__ . \"/wp/wp-blog-header.php\";\n" > {SITES_DIR}/bh-site-command-192.test/app/htdocs/index.php && printf "<?php\neach( \$a );\n" > {SITES_DIR}/bh-site-command-192.test/app/htdocs/tool.php'
-    And I run 'bin/ee site php-compat bh-site-command-192.test --php=8.4 --format=json'
-    Then the command should succeed
-    And the JSON field "status" in STDOUT should be "tool_error"
-    And the JSON field "detail" in STDOUT should contain "htdocs/tool.php is PHP outside the WordPress directory"
+    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "safe_to_upgrade" in STDOUT should be "false"
+    And STDOUT should match "/"errors":[2-9]/"
 
   Scenario: An html site is refused
     Given the html site "bh-site-command-182.test" exists
@@ -394,7 +554,7 @@ Feature: Check the PHP compatibility of a site's code
     Then the command should succeed
     And STDOUT should be exactly:
       """
-      A check of bh-site-command-183.test is already running.
+      A check or an estimate of bh-site-command-183.test is already running.
       """
     When I wait up to 900 seconds for the background command to finish
     Then the command should succeed
@@ -402,7 +562,7 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 
-  Scenario: --estimate prints its JSON while a check of the same site runs
+  Scenario: An estimate while a check of the same site runs is busy, and --cancel stops that check
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
     And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
@@ -410,22 +570,22 @@ Feature: Check the PHP compatibility of a site's code
     And I wait up to 120 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-183.test | grep -qx true" succeeds
     And I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4 --estimate --format=json'
     Then the command should succeed
-    And STDOUT should be valid JSON
-    And STDOUT should match "/^\{.*\}\n?$/"
-    And the JSON field "status" in STDOUT should be "ok"
-    And the JSON field "estimate" in STDOUT should be "true"
-    And the JSON field "site" in STDOUT should be "bh-site-command-183.test"
-    And the JSON field "target" in STDOUT should be "8.4"
-    And STDOUT should match "/"php_files":[1-9][0-9]{3}/"
-    And STDOUT should match "/"estimated_seconds":[1-9]/"
+    And STDOUT should be exactly:
+      """
+      {"v":1,"status":"busy","estimate":true,"site":"bh-site-command-183.test","target":"8.4","safe_to_upgrade":null}
+      """
     And the background command should still be running
-    When I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4 --estimate'
+    When I run 'bin/ee site php-compat bh-site-command-183.test --cancel --format=json'
     Then the command should succeed
-    And STDOUT should match "/^A check of bh-site-command-183\.test for PHP 8\.4 should take about .+ This is an estimate\.\n$/"
-    When I wait up to 900 seconds for the background command to finish
+    And STDOUT should be exactly:
+      """
+      {"v":1,"status":"cancelled","cancel":true,"site":"bh-site-command-183.test"}
+      """
+    When I wait up to 120 seconds for the background command to finish
     Then the command should succeed
-    And the JSON field "status" in STDOUT should be "ok"
+    And the JSON field "status" in STDOUT should be "cancelled"
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
+    And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 
   Scenario: No temporary directory or container is left behind, also when the check times out
     Given the compat-scanner image is available
@@ -454,7 +614,6 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-184.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
 
-  # Deterministic: a scan killed before its cleanup stands in for a running one (the race with a live scan is unit- and live-tested).
   Scenario: --cancel with nothing running says so
     Given the site "bh-site-command-184.test" exists, created with "--type=php"
     When I run 'bin/ee site php-compat bh-site-command-184.test --cancel --format=json'
@@ -471,6 +630,7 @@ Feature: Check the PHP compatibility of a site's code
       """
     And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
 
+  # Deterministic: a scan killed before its cleanup stands in for a running one (the race with a live scan is unit- and live-tested).
   Scenario: --cancel stops the container of a check and removes its temporary directory
     Given the compat-scanner image is available
     And the site "bh-site-command-184.test" exists, created with "--type=php"
