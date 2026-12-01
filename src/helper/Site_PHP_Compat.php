@@ -3,13 +3,12 @@
 namespace EE\Site\Type;
 
 use EE;
+use EE\Model\Site;
 use Symfony\Component\Process\Exception\ProcessSignaledException;
 use Symfony\Component\Process\Exception\ProcessTimedOutException;
 use Symfony\Component\Process\Process;
 use function EE\Utils\delem_log;
 use function EE\Utils\get_flag_value;
-
-require_once __DIR__ . '/Site_PHP_Compat_Layout.php';
 
 /**
  * `ee site php-compat`: runs the compat-scanner image against a site's code and prints its verdict or estimate.
@@ -20,7 +19,8 @@ class Site_PHP_Compat {
 
 	const IMAGE            = 'easyengine/compat-scanner';
 	const SITE_TYPES       = [ 'wp', 'php' ];
-	const DEFAULT_TIMEOUT  = 7200;
+	const DEFAULT_TIMEOUT  = 14400;
+	const TIMEOUT_HINT     = '; run it again with a larger --timeout';
 	const ESTIMATE_TIMEOUT = 120;
 	// Docker's own start and teardown on top of the container's deadline, which normally fires first.
 	const PROCESS_MARGIN = 60;
@@ -28,12 +28,13 @@ class Site_PHP_Compat {
 	// Estimate tuning passed to the scanner (its defaults: 0.1 and 1.5), from runner and host measurements on 2026-11-24.
 	const ESTIMATE_SECONDS_PER_BATCH = '0.5';
 	const ESTIMATE_HIGH_FACTOR       = '2.5';
-	// Refreshing a tag that is already local; past it the local copy serves.
+	// Replacing a local copy whose contract label is wrong.
 	const REPULL_TIMEOUT = 300;
-	// How long --cancel waits for the stopped scan to clean up and release the site lock.
+	// The scanner interface this code reads (env, report keys), as the image's label states it.
+	const CONTRACT_LABEL = 'io.easyengine.compat-scanner.contract';
+	const CONTRACT       = '2';
+	// How long --cancel and delete wait for a stopped check to let go of the site lock; a request twice as old has no --cancel waiting.
 	const CANCEL_WAIT = 60;
-	// A live scan takes the request within about 0.2 s; one that hasn't after this can't act on it.
-	const CANCEL_GRACE = 3;
 	const STDOUT_MAX     = 1048576;
 	const STDERR_MAX     = 65536;
 	const REPORT_MAX     = 134217728;
@@ -44,27 +45,44 @@ class Site_PHP_Compat {
 	const SCAN_STATUSES = [ 'ok', 'no_code_found', 'tool_error' ];
 	const SUMMARY_INTS  = [ 'errors', 'warnings', 'files_checked', 'files_not_checked', 'php_bytes', 'components_checked', 'components_with_errors', 'duration_s' ];
 	const ESTIMATE_INTS = [ 'php_files', 'php_bytes', 'components', 'estimated_seconds', 'estimated_seconds_low', 'estimated_seconds_high' ];
-	// --format=json prints only the documented keys (INTERFACE.md), in this order.
-	const SUMMARY_KEYS  = [ 'v', 'status', 'site', 'target', 'safe_to_upgrade', 'errors', 'warnings', 'files_checked', 'files_not_checked', 'php_bytes', 'components_checked', 'components_with_errors', 'checked', 'not_checked', 'not_checked_more', 'wordpress', 'cross_check', 'ignored', 'duration_s', 'tool' ];
+	// --format=json prints only these keys, in this order (EasyEngine Dashboard validates them).
+	const SUMMARY_KEYS  = [
+		'v',
+		'status',
+		'site',
+		'target',
+		'safe_to_upgrade',
+		'errors',
+		'warnings',
+		'files_checked',
+		'files_not_checked',
+		'php_bytes',
+		'components_checked',
+		'components_with_errors',
+		'checked',
+		'not_checked',
+		'not_checked_more',
+		'wordpress',
+		'ignored',
+		'duration_s',
+		'tool',
+	];
 
 	// stdout stays fixed-size: at most this many not_checked entries, each string at most NOT_CHECKED_CHARS characters.
 	const NOT_CHECKED_STDOUT = 10;
 	const NOT_CHECKED_CHARS  = 256;
 	const TOOL_KEYS     = [ 'phpcs', 'phpcompatibility', 'phpcompatibility_wp', 'image' ];
 	const ESTIMATE_KEYS = [ 'v', 'status', 'estimate', 'site', 'target', 'php_files', 'php_bytes', 'components', 'estimated_seconds', 'estimated_seconds_low', 'estimated_seconds_high', 'inputs' ];
-	const INPUT_KEYS    = [ 'calibration_bytes', 'calibration_seconds', 'startup_seconds', 'bytes_per_second', 'batches', 'seconds_per_batch', 'cpus', 'load_average_1m', 'low_factor', 'high_factor' ];
+	const INPUT_KEYS    = [ 'calibration_bytes', 'calibration_seconds', 'startup_seconds', 'bytes_per_second', 'batches', 'seconds_per_batch', 'cpus', 'load_average_1m', 'low_factor', 'high_factor', 'lint_seconds' ];
 	// File names and messages from the scanned code can hold invalid UTF-8.
 	const JSON_UTF8 = JSON_INVALID_UTF8_SUBSTITUTE; // phpcs:ignore PHPCompatibility.PHP.NewConstants.json_invalid_utf8_substituteFound -- PHP 7.2+; EE needs 7.4.
+	// C0 controls and DEL, for a character class.
+	const CONTROL_CHARS = '\x00-\x1F\x7F';
 	// C1 controls, bidi and zero-width characters: a terminal acts on them or they disguise text.
 	const UNSAFE_CHARS = '\x{80}-\x{9F}\x{061C}\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2060}-\x{2069}\x{FEFF}';
-	// The site's nginx config, whose root is what the site serves.
-	const NGINX_CONF = '/config/nginx/conf.d/main.conf';
 	// A public directory as EE stores it (the pattern Cloner checks site_container_fs_path with).
 	const ROOT_PATTERN = '#^/var/www/htdocs(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$#D';
-	// Size cap for the site files read on the host (main.conf, wp-cli.yml, wp-config.php).
-	const CONFIG_MAX = 1048576;
-	// Size cap for PHP files read on the host (wp-config.php and what it includes, index.php): tokens take ~500x the bytes.
-	const PHP_SOURCE_MAX = 262144;
+
 	/**
 	 * PHP versions each WordPress branch supports, [ lowest, highest ], from WordPress's own "PHP Compatibility and WordPress
 	 * Versions" page (https://make.wordpress.org/core/handbook/references/php-compatibility-and-wordpress-versions/, last
@@ -98,80 +116,38 @@ class Site_PHP_Compat {
 		'4.7' => [ '5.2', '7.1' ],
 	];
 
-	/** Dot-directories of the www-data home in /var/www (app/): tool caches, never site code. */
-	const HOME_DOTDIRS = [ '.wp-cli', '.composer', '.cache', '.config', '.local', '.npm', '.ssh' ];
-
-	/** The include targets of EE's nginx.conf, main.conf and admin-tools.conf, current and historical (dockerfiles nginx, site-type templates). */
-	const NGINX_INCLUDES = [ 'mime.types', 'fastcgi_params', 'fastcgi.conf', '/usr/local/openresty/nginx/conf/conf.d/main.conf', '/usr/local/openresty/nginx/conf/custom/*.conf', 'custom/*.conf', 'user/*.conf', '/etc/nginx/custom/*.conf', '/etc/nginx/conf.d/*.conf', '/etc/nginx/main.conf', '/etc/nginx/default.conf', '/etc/nginx/sites-enabled/*', '/version.conf' ];
-
-	/** Longest php-compat lists the site's files for (PHP outside WordPress, links, .user.ini files). */
-	const WALK_SECONDS = 120;
-
 	// tool_error detail when the site's directory or app/ is missing or its lock can't be opened (a delete in progress).
 	const SITE_GONE = 'the site is being deleted or its files are missing';
 
-	// WP-CLI's project configs (any directory) and the www-data user's own, relative to app/.
-	const WP_CLI_CONFIGS = [ 'wp-cli.yml', 'wp-cli.local.yml' ];
-	const WP_CLI_HOME    = '.wp-cli/config.yml';
-
-	// The only keys a WP-CLI config may set: none of them loads code.
-	const WP_CLI_KEYS = [ 'path', 'url', 'user', 'color', 'quiet', 'debug' ];
-
-	// nginx-helper's bundled Predis (user decision): stock admin/predis.php and includes/class-nginx-helper.php by released
-	// version, verified from wordpress.org's zips. predis.php loads only via class-predis-purger.php, which the stock
-	// class-nginx-helper.php requires only when class Redis is missing; EE's php images ship phpredis.
-	const NGINX_HELPER_RELEASES = [
-		'2.2.0' => '3cb381a86e62310b821d4fe50e42de9180215ec95c8d95b6e39dd613016d7aac',
-		'2.2.1' => '172333813af04fda5019ef6b50b79ffc55eb9862a982b07208daf1394cc695e9',
-		'2.2.2' => '2f1cfa30d246412de08a34b256c3ee7e80a0d0f57d568406d861b81976d15cb8',
-		'2.2.3' => '31a12a66a28a2d4dbc67b8d9482faa1abfe1d17af5398a19f6a01dcfeae7dfa5',
-		'2.2.4' => '2807ff4a45f94e90bc357fbb75749127d34d566b15809b0bb948d6d53c9003cd',
-		'2.2.5' => '782a16ba3180b6278141e341d9592f0f8bcf6083faeca6d8b13402f041fe6df4',
-		'2.3.0' => 'aba8a708987030eb8fa2ddddaeddacd6164a62368414155dd009a42d7f382d2a',
-		'2.3.1' => 'b5508c8ff4f12c865f31fcbd456b01b20970f7e0bd24a4471accce0f2abaa9b4',
-		'2.3.2' => '33ebef47d56421dbb4c521fc4dda5cd53dde6137dae232061d81879cbdbc0733',
-		'2.3.3' => 'aa886e16bd93a406e361922323107ba251e1142e533f066b0bfad20d1da32aa3',
-		'2.3.4' => '0a9e1c709fe4534b68a36991b3f3890e7f3f17aad51081d017f25ab212dfc181',
-		'2.3.5' => '94ed9a06114e3d92f4d221d5dc146148aa84ee3a8f79304215966c14f606b512',
-		'2.4.0' => '7420855acc37c6c9da189a2e48759d95940ec07852b9f3f4b7719297da181024',
-		'2.4.1' => '4812f913cdd19ac9803e3782e6d32f8c51f01057a566c5c083b410a99528f412',
-	];
-
-	// The stock predis.php / class-nginx-helper.php pairs (documentation; NGINX_HELPER_RELEASES pins whole releases).
-	const NGINX_HELPER_PREDIS = [
-		'2.4.1' => [ 'c6393c3aeba2358a1ec9b206fda84c54ead3254184be914b08dce886acc6f670', '44fd41fb9275aef9764e1dfb06e47710986894ebafd4de861c2ec684d71aada5' ],
-		'2.4.0' => [ 'c6393c3aeba2358a1ec9b206fda84c54ead3254184be914b08dce886acc6f670', '2ec2f8579bebdb80024c3bfc2758e21caab7254a563c074cfa9624043c99dfa3' ],
-		'2.3.5' => [ 'c6393c3aeba2358a1ec9b206fda84c54ead3254184be914b08dce886acc6f670', 'd0f945eedb910007232bc0248e6011883661aa6c47a8f7083e027840d6581ae1' ],
-		'2.3.4' => [ 'c6393c3aeba2358a1ec9b206fda84c54ead3254184be914b08dce886acc6f670', '4a64a12cc41d0785664ad52fc6a5e71c1a3f46b290822f4982648b282e48c7cb' ],
-		'2.3.3' => [ 'c6393c3aeba2358a1ec9b206fda84c54ead3254184be914b08dce886acc6f670', '79f77f5c89f5f930e504404ce6efa008a0b260c52b07cb0a588e7894438761d9' ],
-	];
-
-	// Exact link targets that are a sink, never code.
-	const DEV_SINKS = [ '/dev/null', '/dev/stdout', '/dev/stderr' ];
-
-	// Run by the php container's sh: what its PHP-FPM master (pid 1) is, which redis.so it mapped, and every mount point
-	// it sees (mountinfo field 5, octal-escaped). An unreadable mountinfo fails the exec.
-	const FPM_PROBE = <<<'SH'
-m=$(cut -d' ' -f5 /proc/1/mountinfo) || exit 4
-printf 'exe %s\ncmdline %s\nmaps %s\n' "$(readlink /proc/1/exe)" "$(base64 -w0 /proc/1/cmdline)" "$(grep -c -E '[[:space:]]/usr/local/lib/php/extensions/[^/[:space:]]+/redis\.so$' /proc/1/maps)"
-printf '%s\n' "$m" | sed 's/^/mount /'
-SH;
-
-	// php-fpm's process title for the image's stock command. It hides -c, -d and -n: container_config_check() pins those.
-	// Kernels 4.2 to 4.17 leave the trailing NUL out of /proc/<pid>/cmdline, so both forms are accepted.
-	const FPM_MASTER_TITLE = "php-fpm: master process (/usr/local/etc/php-fpm.conf)\0";
-
-	// Largest WordPress language pack (.l10n.php) of nginx-helper this check reads as data.
-	const L10N_MAX = 1048576;
-
-	// Directory names the scanner searches by name only (its manifest's sniff.skipped_dirs); the sniff doesn't apply below them.
-	const SCANNER_SKIP_NAMES = [ 'uploads', 'cache', 'upgrade', 'upgrade-temp-backup', 'node_modules', '.git' ];
+	// Label of an estimate's container naming its site, so --cancel and delete find it.
+	const ESTIMATE_SITE_LABEL = 'ee-php-compat-estimate-site';
 
 	/** EE's own config/nginx/custom/admin-tools.conf (site-type-wp templates/config/nginx/admin-tools.conf.mustache). */
 	const ADMIN_TOOLS_CONF = "# ee-admin pages\nlocation ^~ /ee-admin/ {\n\troot /var/www/htdocs ;\n\tlocation ~ \\.php$ {\n\t\ttry_files \$uri =404;\n\t\tinclude fastcgi_params;\n\t\tfastcgi_pass php;\n\t}\n}\n";
 
-	/** WordPress's own files beside wp-admin/ and wp-includes/, which the scanner never reads (compat-scanner CORE_FILES). */
-	const CORE_FILES = [ 'index.php', 'wp-activate.php', 'wp-blog-header.php', 'wp-comments-post.php', 'wp-config-sample.php', 'wp-cron.php', 'wp-links-opml.php', 'wp-load.php', 'wp-login.php', 'wp-mail.php', 'wp-settings.php', 'wp-signup.php', 'wp-trackback.php', 'xmlrpc.php' ];
+	/**
+	 * One part of an ini section name as PHP's scanner reads it: a double-quoted string with the blanks around it, a
+	 * single-quoted one, a run of other characters (`\` and `$` take the next one along), or a `${VAR}`.
+	 */
+	const INI_SECTION_PART = '[ \t]*+"(?:[^"\\\\]|\\\\.)*+"[ \t]*+|\'[^\']++\'|(?:[^$;"\'\]\\\\\n\r]|\\\\.|\$\\\\[^\\\\$]|\$[^{])++|\$\{[^}]*+\}';
+
+	/** A `.` or `..` path segment, or one a variable right after it may end. */
+	const DOT_SEGMENT = '#(?:^|/)\.\.?(?:/|\$|$)#';
+
+	/** nginx's own root variables at the start of a path: they keep PHP under the root. */
+	const NGINX_ROOT_VARS = '/^\$\{?(?:document_root|realpath_root|request_filename)(?!\w)/';
+
+	/** The nginx container's conf directory, where config/nginx/ is mounted and a relative include resolves. */
+	const NGINX_CONF = '/usr/local/openresty/nginx/conf';
+
+	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
+	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
+
+	// The extensions the scanner reads as code (compat-scanner CODE_EXTENSIONS), for mounts and FPM's limit_extensions.
+	const CODE_EXTENSIONS = [ 'php', 'inc', 'phtml', 'module', 'install', 'theme', 'engine', 'php5', 'php7' ];
+
+	// Longest config line read whole; a longer one counts as unreadable, so memory stays bounded whatever the file.
+	const LINE_BYTES = 1048576;
 
 	/** @var string Site name. */
 	protected $site = '';
@@ -185,11 +161,71 @@ SH;
 	/** @var bool Whether this run is --cancel. */
 	protected $cancel = false;
 
-	/** @var string|null Path argument for the scanner (under /var/www), set by resolve_layout(). */
-	protected $scan_path;
+	/** @var string Path argument for the scanner (under /var/www): the WordPress root, or the root nginx serves. */
+	protected $scan_path = '';
 
-	/** @var string[] --mount arguments for code the site's php container gets from mounts below /var/www. */
-	protected $extra_mounts = [];
+	/** @var string COMPAT_SERVED: the one root nginx serves, or the record's public directory when config/nginx/ doesn't say so for sure. */
+	protected $served = '';
+
+	/** @var string[] --mount arguments for the php container's mounts the scanner gets too. */
+	protected $binds = [];
+
+	/** @var string[] COMPAT_EXTRA_ROOTS: destinations of those mounts outside /var/www. */
+	protected $extra_roots = [];
+
+	/** @var string[] COMPAT_REQUIRE: prepend, append and preload values of the PHP config. */
+	protected $require = [];
+
+	/** @var string[] PHP settings and options whose effect the scan can't follow. */
+	protected $settings = [];
+
+	/** @var string[] include_path entries of the site's PHP config. */
+	protected $include_paths = [];
+
+	/** @var string|null Real path of the site's app/, for paths beside its releases; null when not known. */
+	protected $code;
+
+	/** @var string The FPM pool the next line of an FPM file is in: FPM keeps the last [pool] header across the files it includes. */
+	protected $fpm_pool = '';
+
+	/** @var string[] php-fpm.d files not read yet: FPM reads them where php-fpm.conf includes them. */
+	protected $pool_files = [];
+
+	/** @var string[] listen_key() of each address config/nginx/ passes PHP requests to: fastcgi_pass and upstream servers. */
+	protected $fastcgi = [];
+
+	/**
+	 * @var array short_open_tag by where PHP takes it from: ini (PHP CLI's ini files), fpm (FPM's), cmd (-d), 'pools' (name => listen,
+	 *            value, admin) and 'section' ([PATH=]/[HOST=] On); null when short_tag_on() can't tell.
+	 */
+	protected $short_open_tag = [
+		'pools'   => [],
+		'section' => false,
+	];
+
+	/** @var array[] This check's own not_checked entries: [ file or label, why ]. */
+	protected $ee_entries = [];
+
+	/** @var string|null Image of the running php container; null when it doesn't run. */
+	protected $php_image;
+
+	/** @var string[] Old releases the scanner left out because nginx doesn't serve them (container paths). */
+	protected $old_releases = [];
+
+	/** @var bool Whether nginx serves above a `current` release layout, so every release is scanned. */
+	protected $old_releases_served = false;
+
+	/** @var array|null The live WordPress install the scanner reported: dir, version, branch (null when unknown). */
+	protected $wordpress;
+
+	/** @var array[] The other installs whose core was left out because their version supports the target: dir, version. */
+	protected $other_installs = [];
+
+	/** @var string|null Why the nginx-helper Predis error counts, when the site has one. */
+	protected $predis_counts;
+
+	/** @var string|null The file the scanner found naming a phar, which makes every phar not checked. */
+	protected $phar_named_by;
 
 	/** @var string|null Status of this scan's result, so cleanup() knows whether a late --cancel can still be honoured. */
 	protected $result_status;
@@ -197,68 +233,20 @@ SH;
 	/** @var resource|null The site lock `ee site delete` keeps until it ends. */
 	protected $delete_lock;
 
-	/** @var resource|null An estimate lock held while `ee site delete` removes it. */
-	protected $estimate_lock;
-
 	/** @var bool Whether cleanup() took a --cancel request that arrived after the scan's last check. */
 	protected $late_cancel = false;
 
-	/** @var string|null Host directory the scan looked in, for the no_code_found text (set by resolve_layout(), before any scan). */
-	protected $looked_in;
-
-	/** @var string|null The site's nginx config path, for the no_code_found text (set by resolve_layout(), before any scan). */
-	protected $nginx_conf;
-
-	/** @var bool Whether this is a WordPress scan (its WordPress directory, core left out) rather than all of htdocs. */
-	protected $wp_layout = false;
-
-	/** @var array|null WordPress's version ( version, branch ) read from the scanned root's wp-includes/version.php. */
-	protected $wp_version;
-
-	/** @var array|null What resolve_layout() found, for the cross-check: wp, and as real host paths scan (the scanner's root), top, abspath, a2 index. */
-	protected $cross_layout;
-
-	/** @var string|null Real path of the wp-config.php WordPress loads when that makes EE's app/wp-config.php unused (shape (c)). */
-	protected $ee_config_unused_by;
-
-	/** @var string The site's app/ with a trailing slash (resolve_layout()), for paths named in output. */
+	/** @var string The site's app/ with a trailing slash, for paths named in output. */
 	protected $app_path = '';
 
-	/** @var bool Whether the php container has EE's admin-tools at /var/www/htdocs/ee-admin (extra_mounts()). */
-	protected $admin_tools_mount = false;
+	/** @var string[] Phars no scanned code names, cleaned and cut: listed as ignored. */
+	protected $phars = [];
 
-	/** @var string[] Resolved host paths of the accepted extra mounts (extra_mounts()). */
-	protected $mount_points = [];
-
-	/** @var string[] The manifest's `checked` container paths, decoded (cross_check()). */
-	protected $manifest_checked = [];
-
-	/** @var string|null Real path of the wp-config.php WordPress loads, validated by check_wp_config(). */
-	protected $loaded_config;
-
-	/** @var string[] WP-CLI configs found in the site's files, relative to app/. */
-	protected $wp_cli_files = [];
-
-	/** @var string[] Real paths of config files accepted only because nothing loads them: never valid link targets. */
-	protected $unused_configs = [];
-
-	/** @var int Second the scan started (scan_start_time()); a file with a ctime from then on may not be what the scanner read. */
-	protected $scan_start = PHP_INT_MAX;
-
-	/** @var string|null Id of the site's running php container (extra_mounts()); null when it doesn't run. */
-	protected $php_container;
-
-	/** @var array[] Findings dropped from the verdict by an exact exemption: [ file, reason, count ]. */
-	protected $ignored = [];
+	/** @var int[] Errors of nginx-helper's bundled Predis left out of the verdict, by where the scanner reports each copy. */
+	protected $predis_ignored = [];
 
 	/** @var bool Whether the last lock_site() couldn't open the site directory (gone during a delete). */
 	protected $lock_unopenable = false;
-
-	/** @var array|null The cross-check of the scanner's manifest (cross_check()). */
-	protected $cross;
-
-	/** @var bool Whether the record/nginx root mismatch was already reported. */
-	protected $warned_root = false;
 
 	/** @var string|null The PHP version the site's record says, major.minor; null when unknown. */
 	protected $current_php;
@@ -269,8 +257,8 @@ SH;
 	/** @var string|null Cancel request file a scan watches once it holds the site lock. */
 	protected $cancel_marker;
 
-	/** @var resource|null Shared lock --cancel holds while its request is live. */
-	protected $cancel_guard;
+	/** @var array|null The cancel request this run wrote, the site directory and its token (null for a delete), while a check may still take it. */
+	protected $own_request;
 
 	/** @var string|null This run's directory mounted at /out, while it exists. */
 	protected $temp_dir;
@@ -278,7 +266,7 @@ SH;
 	/** @var string|null Name of a scan container that may still exist. */
 	protected $active_container;
 
-	/** @var resource|null Lock on the site directory while a scan runs, or on the site's estimate lock file while an estimate runs. */
+	/** @var resource|null Lock on the site directory while a scan or an estimate runs. */
 	protected $lock;
 
 	/** @var string|null Label value of this estimate's container while cleanup() may have to remove it. */
@@ -287,7 +275,7 @@ SH;
 	/** @var resource|null Shared host-wide lock while this check uses the scanner image, so no other check removes its tag. */
 	protected $image_lock;
 
-	/** @var array|null --output directory as validated: path, dev, ino. */
+	/** @var string|null Real directory of --output, as validated. */
 	protected $output_dir;
 
 	/** @var string|null Temporary file of write_report() until it is renamed. */
@@ -386,17 +374,13 @@ SH;
 				$result = $this->run_estimate( $site_data );
 			} else {
 				$result = $this->run_scan( $site_data, (int) $timeout, $output );
-				// A scan stopped by --cancel fails in whichever step it was in; report the cancel instead.
-				if ( 'ok' !== $result['doc']['status'] && $this->cancel_requested() ) {
-					$result = $this->cancelled();
-				}
-				$this->result_status = $result['doc']['status'];
 			}
+			$this->result_status = $result['doc']['status'];
 		} finally {
 			$this->cleanup();
 		}
 		if ( $this->late_cancel ) {
-			// The request came while this scan cleaned up; --cancel reads its removal as stopped, so say the same.
+			// A check stopped by --cancel fails in whichever step it was in, and cleanup() took the request: report the cancel.
 			$result = $this->doc( 'cancelled' );
 		}
 
@@ -448,7 +432,7 @@ SH;
 		if ( '' === $output || '/' !== $output[0] ) {
 			EE::error( '--output must be an absolute path.' );
 		}
-		if ( ! preg_match( '//u', $output ) || preg_match( '/[\x00-\x1F\x7F' . self::UNSAFE_CHARS . ']/u', $output ) ) {
+		if ( ! preg_match( '//u', $output ) || preg_match( '/[' . self::CONTROL_CHARS . self::UNSAFE_CHARS . ']/u', $output ) ) {
 			EE::error( '--output must not contain control characters.' );
 		}
 		$name = basename( $output );
@@ -459,18 +443,19 @@ SH;
 		if ( false === $dir || ! is_dir( $dir ) ) {
 			EE::error( 'The directory of --output does not exist: ' . dirname( $output ) );
 		}
-		// Another user who can rename entries there could redirect the root-owned write.
-		if ( ! $this->trusted_dir( $dir ) ) {
-			EE::error( "--output must be in a directory only root can change: $dir or one of its parents is owned by another user or writable by others." );
-		}
-		if ( is_dir( $output ) && ! is_link( $output ) ) {
-			EE::error( "--output is a directory: $output" );
-		}
 		// The rename would replace a device node such as /dev/null with the report.
-		foreach ( [ '/dev', '/proc', '/sys', '/run' ] as $system ) {
+		foreach ( [ '/dev', '/proc', '/sys' ] as $system ) {
 			if ( $dir === $system || 0 === strpos( $dir, "$system/" ) ) {
 				EE::error( "--output can't be in $system: $output" );
 			}
+		}
+		// Anyone could rename entries there and redirect root's write; the sticky bit (/tmp) stops that.
+		$mode = fileperms( $dir );
+		if ( ( $mode & 0002 ) && ! ( $mode & 01000 ) ) {
+			EE::error( "--output can't be in a directory everyone can write unless it is sticky like /tmp: $dir" );
+		}
+		if ( is_dir( $output ) && ! is_link( $output ) ) {
+			EE::error( "--output is a directory: $output" );
 		}
 		if ( ! self::replaceable( $output ) ) {
 			EE::error( "--output is not a regular file: $output" );
@@ -484,12 +469,7 @@ SH;
 		if ( ! $writable ) {
 			EE::error( 'The directory of --output is not writable: ' . dirname( $output ) );
 		}
-		$stat             = stat( $dir );
-		$this->output_dir = [
-			'path' => $dir,
-			'dev'  => $stat['dev'],
-			'ino'  => $stat['ino'],
-		];
+		$this->output_dir = $dir;
 
 		return $output;
 	}
@@ -502,95 +482,32 @@ SH;
 	 * @return array 'doc' (summary to print) and 'report' (decoded report, ok only).
 	 */
 	protected function run_scan( $site_data, $timeout, $output ) {
-
-		$image = $this->image();
-		if ( null === $image ) {
-			return $this->doc( 'tool_error', 'no ' . self::IMAGE . ' tag in img-versions.json' );
+		$started = $this->start( $site_data );
+		if ( isset( $started['doc'] ) ) {
+			return $started;
 		}
-		$code = $this->code_dir( $site_data->site_fs_path );
-		if ( null === $code ) {
-			// R48: delete removes the site's files before its record, so no app/ is never "no code found".
-			return $this->doc( 'tool_error', self::SITE_GONE );
-		}
-		if ( false === $code ) {
-			return $this->doc( 'tool_error', "can't resolve {$site_data->site_fs_path}/app, the link to the site's code" );
-		}
-		// Read first so a layout this check refuses is answered at once, without a lock or a pull; read again under the lock.
-		$layout = $this->resolve_layout( $site_data, $code );
-		if ( null !== $layout ) {
-			return $layout;
-		}
-		if ( false !== strpbrk( $code, ',"' ) ) {
-			return $this->doc( 'tool_error', 'the site code path has a comma or a quote' );
-		}
-
-		// Two EE runs can't both pass the container check below and then clear each other's directory as a leftover.
-		if ( ! $this->lock_site( $site_data->site_fs_path ) ) {
-			return $this->restore_running( $site_data->site_fs_path ) ? $this->doc( 'tool_error', 'a restore of the site is running' ) : $this->doc( 'busy' );
-		}
-		// R48: a site directory that can't be opened is being deleted (delete removes it before the record); never scan unlocked.
-		if ( $this->lock_unopenable ) {
-			return $this->doc( 'tool_error', is_dir( $site_data->site_fs_path ) ? "the site's directory {$site_data->site_fs_path} can't be opened for locking" : self::SITE_GONE );
-		}
-		$parent = $this->temp_parent();
-		if ( null !== $parent ) {
-			$this->cancel_marker = $this->cancel_path( $parent );
-			$this->clear_stale_cancel();
-		}
-		$name   = 'ee-php-compat-' . $this->site;
-		$status = $this->container_status( $name );
-		if ( 'running' === $status ) {
-			return $this->doc( 'busy' );
-		}
-		if ( 'unknown' === $status ) {
-			return $this->doc( 'tool_error', "could not check the container $name" );
-		}
-		if ( 'exited' === $status ) {
-			EE::debug( "Removing the leftover container $name." );
-			// Known limit: a container whose --rm is still in progress can't be removed again, which reads as this tool_error.
-			if ( 0 !== $this->docker( [ 'docker', 'rm', '-f', $name ], 60 )['code'] ) {
-				return $this->doc( 'tool_error', "could not remove the leftover container $name" );
-			}
-		}
-
-		$this->hold_image();
-		$pull = $this->ensure_image( $image );
-		if ( null !== $pull ) {
-			return $this->doc( 'tool_error', $pull );
-		}
-		// From here on a changed file may not be what was validated or scanned (cross_check() compares ctime).
-		$this->scan_start = $this->scan_start_time();
-		// Read under the site lock and after the pull, so the layout checked is the one scanned.
-		$layout = $this->resolve_layout( $site_data, $code );
-		if ( null !== $layout ) {
-			return $layout;
-		}
-		$mounts = $this->extra_mounts( $site_data, $code );
-		if ( is_string( $mounts ) ) {
-			return $this->doc( 'tool_error', $mounts );
-		}
-
-		$out = $this->make_temp_dir();
+		list( $image, $code ) = $started;
+		$out                  = $this->make_temp_dir();
 		if ( null === $out ) {
 			return $this->doc( 'tool_error', 'could not create the temporary directory' );
 		}
 		if ( false !== strpbrk( $out, ',"' ) ) {
 			return $this->doc( 'tool_error', 'the temporary directory path has a comma or a quote' );
 		}
-
 		if ( $this->cancel_requested() ) {
 			return $this->cancelled();
 		}
 
 		// From here until cleanup() confirms it is gone, /out may be in use by this container.
+		$name                   = $this->container_name();
 		$this->active_container = $name;
 		$run                    = $this->docker( $this->docker_run_args( 'scan', $image, $site_data, $code, $out, $timeout ), $timeout + self::PROCESS_MARGIN, true );
 		if ( $run['timed_out'] ) {
-			return $this->doc( 'tool_error', "timed out after $timeout s" );
+			return $this->doc( 'tool_error', "timed out after $timeout s" . self::TIMEOUT_HINT );
 		}
-
 		// Docker refuses a taken name before creating anything, so nothing is printed, and the other container exists.
-		if ( 125 === $run['code'] && '' === trim( $run['stdout'] ) && false !== stripos( $run['stderr'], 'Conflict' ) && false !== strpos( $run['stderr'], $name ) && false !== $this->container_status( $name ) ) {
+		$conflict = 125 === $run['code'] && '' === trim( $run['stdout'] ) && false !== stripos( $run['stderr'], 'Conflict' );
+		if ( $conflict && false !== strpos( $run['stderr'], $name ) && false !== $this->container_status( $name ) ) {
 			// That container is another run's: leave it alone.
 			$this->active_container = null;
 
@@ -601,41 +518,22 @@ SH;
 		if ( null === $doc || ! $this->valid_scan_doc( $doc ) ) {
 			return $this->doc( 'tool_error', self::exit_detail( $run, 'without a valid result' ) );
 		}
-		if ( 'ok' !== $doc['status'] ) {
+		if ( 'tool_error' === $doc['status'] && 0 === strpos( $doc['detail'], 'timed out after ' ) ) {
+			return $this->doc( 'tool_error', $doc['detail'] . self::TIMEOUT_HINT );
+		}
+		if ( 'no_code_found' === $doc['status'] && $this->ee_entries ) {
+			// This check's own entries still count: "can't confirm" rather than "no code".
+			list( $doc, $report ) = self::empty_scan( $doc, $image );
+		} elseif ( 'ok' !== $doc['status'] ) {
 			return $this->doc( $doc['status'], 'tool_error' === $doc['status'] ? $doc['detail'] : null );
-		}
-
-		// The container ended (docker run --rm returns once it is removed), so nothing changes /out any more.
-		$file = $out . '/report.json';
-		clearstatcache( true, $file );
-		$size = @filesize( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- a missing file is refused below.
-		if ( false !== $size && $size > self::REPORT_MAX ) {
-			return $this->doc( 'tool_error', 'the report is larger than ' . ( self::REPORT_MAX >> 20 ) . ' MiB' );
-		}
-
-		$raw    = null;
-		$report = null;
-		try {
-			self::raise_memory_limit();
-			$raw = \EE\Site\Utils\get_container_file_contents( $file, $out, self::REPORT_MAX );
-			if ( ! $this->make_room( self::decode_cost( $raw ) ) ) {
-				return $this->doc( 'tool_error', sprintf( 'the report (%s) needs more memory to read than is available', self::size( strlen( $raw ) ) ) );
+		} else {
+			$report = $this->read_report( $out, $doc );
+			if ( ! is_array( $report ) ) {
+				return $this->doc( 'tool_error', null === $report ? self::exit_detail( $run, 'without a valid report' ) : $report );
 			}
-			$report = json_decode( $raw, true, 512, self::JSON_UTF8 );
-		} catch ( \Exception $e ) {
-			EE::debug( 'php-compat report: ' . self::clean( $e->getMessage() ) );
 		}
-		// The scanner never prints invalid UTF-8; the decode above only substitutes it, and --output publishes these bytes as they are.
-		if ( ! is_array( $report ) || 1 !== preg_match( '//u', $raw ) || ! $this->valid_report( $report, $doc ) ) {
-			return $this->doc( 'tool_error', self::exit_detail( $run, 'without a valid report' ) );
-		}
-
-		// The final gate: every code file in app/ is one the scanner read or reported, or an exact exempt shape.
-		$this->cross = $this->cross_check( $code, $out );
-
-		// Exact exemption (user decision): nginx-helper's bundled Predis isn't loaded when phpredis is.
-		$this->ignored = [];
-		$this->ignore_unused_predis( $code, $doc, $report );
+		$this->read_installs( $report );
+		$this->ignore_unused_predis( $doc, $report );
 
 		// Last point a cancel wins: after it, the result stands and --output is written.
 		if ( $this->cancel_requested() ) {
@@ -665,63 +563,78 @@ SH;
 	}
 
 	/**
+	 * @param array  $doc   The scanner's no_code_found answer.
+	 * @param string $image Scanner image with its tag.
+	 *
+	 * @return array [ summary, report ] of an ok scan that found nothing.
+	 */
+	protected static function empty_scan( array $doc, $image ) {
+		$doc           = array_fill_keys( self::SUMMARY_INTS, 0 ) + $doc;
+		$doc['status'] = 'ok';
+		$doc['tool']   = [
+			'image' => $image,
+		];
+		$report        = [
+			'components'            => [],
+			'not_checked'           => [],
+			'wordpress_installs'    => [],
+			'excluded_old_releases' => [],
+			'phars'                 => [],
+			'phar_named_by'         => null,
+		];
+
+		return [ $doc, $report ];
+	}
+
+	/**
+	 * The container ended (docker run --rm returns once it is removed), so nothing changes /out any more.
+	 *
+	 * @param string $out This run's /out.
+	 * @param array  $doc Validated stdout summary.
+	 *
+	 * @return array|string|null The validated report, a tool_error detail, or null when it is missing or invalid.
+	 */
+	protected function read_report( $out, array $doc ) {
+		$file = $out . '/report.json';
+		clearstatcache( true, $file );
+		$size = @filesize( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- a missing file is refused below.
+		if ( false !== $size && $size > self::REPORT_MAX ) {
+			return 'the report is larger than ' . ( self::REPORT_MAX >> 20 ) . ' MiB';
+		}
+		$raw    = null;
+		$report = null;
+		try {
+			self::raise_memory_limit();
+			$raw = \EE\Site\Utils\get_container_file_contents( $file, $out, self::REPORT_MAX );
+			if ( ! $this->make_room( self::decode_cost( $raw ) ) ) {
+				return sprintf( 'the report (%s) needs more memory to read than is available', self::size( strlen( $raw ) ) );
+			}
+			$report = json_decode( $raw, true, 512, self::JSON_UTF8 );
+		} catch ( \Exception $e ) {
+			EE::debug( 'php-compat report: ' . self::clean( $e->getMessage() ) );
+		}
+		// The scanner never prints invalid UTF-8, so a report with it is corrupt; the decode above would only substitute it.
+		if ( ! is_array( $report ) || 1 !== preg_match( '//u', $raw ) || ! $this->valid_report( $report, $doc ) ) {
+			return null;
+		}
+
+		return $report;
+	}
+
+	/**
 	 * @param object $site_data Site record.
 	 *
 	 * @return array 'doc' (estimate to print) and 'report' (always null).
 	 */
 	protected function run_estimate( $site_data ) {
-
-		$image = $this->image();
-		if ( null === $image ) {
-			return $this->doc( 'tool_error', 'no ' . self::IMAGE . ' tag in img-versions.json' );
+		$started = $this->start( $site_data );
+		if ( isset( $started['doc'] ) ) {
+			return $started;
 		}
-		$code = $this->code_dir( $site_data->site_fs_path );
-		if ( null === $code ) {
-			// R48: delete removes the site's files before its record, so no app/ is never "no code found".
-			return $this->doc( 'tool_error', self::SITE_GONE );
+		list( $image, $code ) = $started;
+		if ( $this->cancel_requested() ) {
+			return $this->cancelled();
 		}
-		if ( false === $code ) {
-			return $this->doc( 'tool_error', "can't resolve {$site_data->site_fs_path}/app, the link to the site's code" );
-		}
-		// Read first so a layout this check refuses is answered at once, without a lock or a pull; read again under the lock.
-		$layout = $this->resolve_layout( $site_data, $code );
-		if ( null !== $layout ) {
-			return $layout;
-		}
-		if ( false !== strpbrk( $code, ',"' ) ) {
-			return $this->doc( 'tool_error', 'the site code path has a comma or a quote' );
-		}
-		// Before the lock: `ee site delete` waits only for the estimate's own time limit, not for a slow pull.
-		$this->hold_image();
-		$pull = $this->ensure_image( $image );
-		if ( null !== $pull ) {
-			return $this->doc( 'tool_error', $pull );
-		}
-		// One estimate per site at a time; it never waits for a scan.
-		$locked = $this->lock_estimate();
-		if ( null === $locked ) {
-			return $this->doc( 'tool_error', 'could not create the estimate lock' );
-		}
-		if ( ! $locked ) {
-			return $this->doc( 'busy' );
-		}
-		// Taken before this check, so a restore starting now sees the estimate lock (Site_Backup_Restore::hold_scan_lock()).
-		if ( $this->restore_running( $site_data->site_fs_path ) ) {
-			return $this->doc( 'tool_error', 'a restore of the site is running' );
-		}
-		// The pull ran unlocked: a delete may have gone through meanwhile, and the layout is read only now.
-		if ( ! is_dir( $site_data->site_fs_path ) || $this->code_dir( $site_data->site_fs_path ) !== $code ) {
-			return $this->doc( 'tool_error', 'the site was deleted or changed while the scanner image was pulled' );
-		}
-		$layout = $this->resolve_layout( $site_data, $code );
-		if ( null !== $layout ) {
-			return $layout;
-		}
-		$mounts = $this->extra_mounts( $site_data, $code );
-		if ( is_string( $mounts ) ) {
-			return $this->doc( 'tool_error', $mounts );
-		}
-
 		// The client ignores signals (no --sig-proxy) and a timeout stops only the client: cleanup() removes the container by label.
 		$this->estimate_label = bin2hex( random_bytes( 8 ) );
 		$run                  = $this->docker( $this->docker_run_args( 'estimate', $image, $site_data, $code ), self::ESTIMATE_TIMEOUT + self::PROCESS_MARGIN, true );
@@ -737,215 +650,1622 @@ SH;
 		if ( null === $doc || ! $this->valid_estimate_doc( $doc ) ) {
 			return $this->doc( 'tool_error', self::exit_detail( $run, 'without a valid result' ) );
 		}
-		if ( 'ok' !== $doc['status'] ) {
+		if ( 'no_code_found' === $doc['status'] && $this->ee_entries ) {
+			// As the check answers: this check's own entries still count, so there is a check to run.
+			$doc             = array_fill_keys( self::ESTIMATE_INTS, 0 ) + $doc;
+			$doc['status']   = 'ok';
+			$doc['estimate'] = true;
+			$doc['target']   = $this->target;
+			$doc['inputs']   = [];
+		} elseif ( 'ok' !== $doc['status'] ) {
 			return $this->doc( $doc['status'], 'tool_error' === $doc['status'] ? $doc['detail'] : null );
 		}
 
+		$estimate = $this->with_site( self::pick( $doc, self::ESTIMATE_KEYS ) );
+		// A JSON object even with nothing in it.
+		$estimate['inputs'] = (object) $estimate['inputs'];
+
 		return [
-			'doc'    => $this->with_site( self::pick( $doc, self::ESTIMATE_KEYS ) ),
+			'doc'    => $estimate,
 			'report' => null,
 		];
 	}
 
 	/**
-	 * --cancel: stop the site's running scan and remove what it left. Estimates have no named container and are never stopped.
+	 * Steps a scan and an estimate share: the site lock, the image, then what the scanner needs to see what PHP runs.
+	 *
+	 * @param object $site_data Site record.
+	 *
+	 * @return array [ image, code ] or, in 'doc', the result to print.
+	 */
+	protected function start( $site_data ) {
+		$image = $this->image();
+		if ( null === $image ) {
+			return $this->doc( 'tool_error', 'no ' . self::IMAGE . ' tag in img-versions.json' );
+		}
+		$code = $this->code_dir( $site_data->site_fs_path );
+		if ( null === $code ) {
+			// Delete removes the site's files before its record, so no app/ is never "no code found".
+			return $this->doc( 'tool_error', self::SITE_GONE );
+		}
+		if ( false === $code ) {
+			return $this->doc( 'tool_error', "can't resolve {$site_data->site_fs_path}/app, the link to the site's code" );
+		}
+		if ( false !== strpbrk( $code, ',"' ) ) {
+			return $this->doc( 'tool_error', 'the site code path has a comma or a quote' );
+		}
+		// One lock per site: a check and an estimate never overlap, and a restore holds it shared.
+		if ( ! $this->lock_site( $site_data->site_fs_path ) ) {
+			return $this->restore_running( $site_data->site_fs_path ) ? $this->doc( 'tool_error', 'a restore of the site is running' ) : $this->doc( 'busy' );
+		}
+		$this->watch_cancel();
+		// A site directory that can't be opened is being deleted (delete removes it before the record); never scan unlocked.
+		if ( $this->lock_unopenable ) {
+			$unopenable = "the site's directory {$site_data->site_fs_path} can't be opened for locking";
+			return $this->doc( 'tool_error', is_dir( $site_data->site_fs_path ) ? $unopenable : self::SITE_GONE );
+		}
+		if ( ! $this->estimate ) {
+			$leftover = $this->remove_leftover_container();
+			if ( null !== $leftover ) {
+				return $leftover;
+			}
+		}
+		$this->hold_image();
+		$pull = $this->ensure_image( $image );
+		if ( null !== $pull ) {
+			return $this->doc( 'tool_error', $pull );
+		}
+		$inputs = $this->read_inputs( $site_data, $code );
+		if ( null !== $inputs ) {
+			return $this->doc( 'tool_error', $inputs );
+		}
+
+		return [ $image, $code ];
+	}
+
+	/**
+	 * @param string|null $site Site; this run's when null.
+	 *
+	 * @return string The scan container's name; core's `ee cli update` looks for it too.
+	 */
+	protected function container_name( $site = null ) {
+		return 'ee-php-compat-' . ( $site ?? $this->site );
+	}
+
+	/**
+	 * @return array|null busy or tool_error result, or null when no container of the site's name is left.
+	 */
+	protected function remove_leftover_container() {
+		$name   = $this->container_name();
+		$status = $this->container_status( $name );
+		if ( 'running' === $status ) {
+			return $this->doc( 'busy' );
+		}
+		if ( 'unknown' === $status ) {
+			return $this->doc( 'tool_error', "could not check the container $name" );
+		}
+		if ( 'exited' === $status ) {
+			EE::debug( "Removing the leftover container $name." );
+			// Known limit: a container whose --rm is still in progress can't be removed again, which reads as this tool_error.
+			if ( 0 !== $this->docker( [ 'docker', 'rm', '-f', $name ], 60 )['code'] ) {
+				return $this->doc( 'tool_error', "could not remove the leftover container $name" );
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * What the scanner needs besides app/: the php container's mounts, the root nginx serves, where WordPress is, and the
+	 * files PHP is told to load first. Nothing here refuses a site file.
+	 *
+	 * @param object $site_data Site record.
+	 * @param string $code      Real path of the site's app/.
+	 *
+	 * @return string|null tool_error detail.
+	 */
+	protected function read_inputs( $site_data, $code ) {
+		$this->app_path    = $site_data->site_fs_path . '/app/';
+		$record_php        = isset( $site_data->php_version ) ? (string) $site_data->php_version : '';
+		$this->current_php = preg_match( '/^\d+\.\d+$/D', $record_php ) ? $record_php : null;
+		$config            = $this->php_container( $site_data, $code );
+		if ( is_string( $config ) ) {
+			return $config;
+		}
+		// First: an include_path outside the live release decides what read_nginx_roots() sends.
+		$this->read_php_settings( $config );
+		$this->code = $code;
+		list( $hint, $sure ) = $this->read_nginx_roots( $site_data );
+		$rel                 = (string) self::www_rel( $hint );
+		$this->scan_path     = $hint;
+		if ( 'wp' === $site_data->site_type ) {
+			$this->scan_path = '/var/www/' . $this->wordpress_hint( $code, $rel );
+		}
+		$this->old_releases_served = '' !== $this->served && $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
+		if ( $this->settings ) {
+			$this->ee_entries[] = [ 'PHP settings', 'PHP settings this check can\'t follow: ' . implode( '; ', array_unique( $this->settings ) ) ];
+		}
+
+		return null;
+	}
+
+	/**
+	 * The site's php container as the scanner must see it: its mounts become binds, extra roots or not-checked entries.
+	 *
+	 * @param object $site_data Site record.
+	 * @param string $code      Real path of the site's app/.
+	 *
+	 * @return string[]|string php_config_files(), or a tool_error detail.
+	 */
+	protected function php_container( $site_data, $code ) {
+		$this->binds          = [];
+		$this->extra_roots    = [];
+		$this->ee_entries     = [];
+		$this->settings       = [];
+		$this->php_image      = null;
+		$this->short_open_tag = [
+			'pools'   => [],
+			'section' => false,
+		];
+		$label                = 'label=io.easyengine.site=' . $this->site;
+		$service              = 'label=com.docker.compose.service=php';
+		$ps                   = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $label, '--filter', $service ], 60 );
+		if ( 0 !== $ps['code'] ) {
+			return 'could not list the site\'s php container: ' . self::first_line( $ps['stderr'] );
+		}
+		$ids = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
+		// EE runs one php container per site; with more, which one serves a request (and what it mounts) is unknown.
+		if ( count( $ids ) > 1 ) {
+			return 'the site has more than one php container (' . count( $ids ) . '), which this check can\'t confirm';
+		}
+		$config = [
+			'/usr/local/etc' => $site_data->site_fs_path . '/config/php',
+		];
+		if ( ! $ids ) {
+			$this->stopped_site_mounts( $site_data->site_fs_path );
+
+			return self::php_config_files( $config );
+		}
+		$inspect = $this->docker( [ 'docker', 'inspect', '--format', '{{json .}}', $ids[0] ], 60 );
+		$info    = 0 === $inspect['code'] ? json_decode( trim( $inspect['stdout'] ), true ) : null;
+		if ( ! isset( $info['Mounts'], $info['Config'] ) || ! is_array( $info['Mounts'] ) || ! is_array( $info['Config'] ) ) {
+			return 'could not read the mounts of the site\'s php container';
+		}
+		$this->php_image     = isset( $info['Config']['Image'] ) ? (string) $info['Config']['Image'] : '';
+		$this->container_php = preg_match( '#^easyengine/php(\d+\.\d+):#', $this->php_image, $m ) ? $m[1] : null;
+		$image = $this->image_config( isset( $info['Image'] ) ? (string) $info['Image'] : '' );
+		$this->command_settings( $info['Config'], $image );
+		$user       = isset( $info['Config']['User'] ) ? (string) $info['Config']['User'] : '';
+		$other_user = null !== $image && self::user_id( (string) ( $image['User'] ?? '' ) ) !== self::user_id( $user );
+		// PHP may then read files the scanner's uid 33 can't, which the scanner skips without an entry.
+		if ( $other_user || ! empty( $info['HostConfig']['GroupAdd'] ) ) {
+			$why                = 'the php container\'s user or groups differ from its image\'s, so PHP may read files this check can\'t';
+			$this->ee_entries[] = [ 'php container groups', $why ];
+		}
+		$own_ini = false;
+		foreach ( $info['Mounts'] as $mount ) {
+			$dst = isset( $mount['Destination'] ) ? rtrim( (string) $mount['Destination'], '/' ) : '';
+			$src = isset( $mount['Source'] ) ? (string) $mount['Source'] : '';
+			if ( '/var/www' === $dst ) {
+				// The record and the container disagree about where the site's files are: no EE command makes that.
+				if ( realpath( $src ) !== $code ) {
+					return 'the site\'s php container gets /var/www from ' . self::clean( $src ) . ', not the site\'s app/ (' . $code . ')';
+				}
+				continue;
+			}
+			if ( '/usr/local/etc' === $dst || 0 === strpos( $dst, '/usr/local/etc/' ) ) {
+				$config[ $dst ] = $src;
+				$own_ini        = $own_ini || in_array( $dst, [ '/usr/local/etc', '/usr/local/etc/php', '/usr/local/etc/php/php.ini' ], true );
+				continue;
+			}
+			$this->classify_mount( $mount, $dst, $src, $site_data->site_fs_path, $code );
+		}
+		if ( ! $own_ini ) {
+			// The image's own php.ini applies, and EE's turn short tags off.
+			$this->short_open_tag['ini'] = false;
+			$this->short_open_tag['fpm'] = false;
+		}
+
+		return self::php_config_files( $config );
+	}
+
+	/**
+	 * @param string $user A container's user: name or uid, and an optional group.
+	 *
+	 * @return string The same identity in one spelling: www-data, uid and gid 33 in EE's php images, as 33, and group 33 of uid 33 dropped.
+	 */
+	protected static function user_id( $user ) {
+		list( $uid, $gid ) = array_pad( explode( ':', $user, 2 ), 2, '' );
+		$uid               = 'www-data' === $uid ? '33' : $uid;
+		$gid               = 'www-data' === $gid ? '33' : $gid;
+
+		return '' === $gid || ( '33' === $uid && '33' === $gid ) ? $uid : "$uid:$gid";
+	}
+
+	/**
+	 * A mount of the php container outside /usr/local/etc: ignored when it can't hold site code, bound into the scanner,
+	 * or a not-checked entry.
+	 *
+	 * @param array  $mount    docker inspect Mounts entry.
+	 * @param string $dst      Its destination, without a trailing slash.
+	 * @param string $src      Its host source.
+	 * @param string $site_dir Site directory.
+	 * @param string $code     Real path of the site's app/.
+	 */
+	protected function classify_mount( array $mount, $dst, $src, $site_dir, $code ) {
+		$unbindable = [ $dst, 'a php container mount this check can\'t mount into the scanner' ];
+		$real       = realpath( $src );
+		if ( '/var/log/php' === $dst && false !== $real && realpath( "$site_dir/logs/php" ) === $real ) {
+			return;
+		}
+		if ( self::ee_newrelic_mount( $mount ) && $this->ee_plain_volume( $mount['Name'] ) ) {
+			return;
+		}
+		$rel   = self::www_rel( $dst );
+		$below = null !== $rel;
+		// EE's own admin tools, not the site's code.
+		if ( '/var/www/htdocs/ee-admin' === $dst && false !== $real && realpath( EE_ROOT_DIR . '/admin-tools' ) === $real ) {
+			return;
+		}
+		$dir = false !== $real && is_dir( $real );
+		if ( ! $below && ! $dir && false !== $real && ! self::code_name( $dst ) && ! self::code_name( $src ) ) {
+			// A time zone file, a certificate, a socket: not site code.
+			return;
+		}
+		// --mount takes CSV, and the scanner refuses a control character in COMPAT_EXTRA_ROOTS.
+		if ( '' === $src || false === $real || preg_match( '/[,"' . self::CONTROL_CHARS . ']/', $src . $dst ) ) {
+			$this->ee_entries[] = $unbindable;
+			return;
+		}
+		if ( $below ) {
+			// The scanner's /var/www is read-only, so the mount point must already be there.
+			if ( null === self::resolve_in( $code, $rel ) ) {
+				$this->ee_entries[] = $unbindable;
+				return;
+			}
+			array_push( $this->binds, '--mount', "type=bind,src=$src,dst=$dst,readonly" );
+			return;
+		}
+		if ( ! $dir ) {
+			$this->ee_entries[] = [ $dst, 'a code file mounted into the php container' ];
+			return;
+		}
+		if ( self::runtime_path( $dst ) ) {
+			$this->ee_entries[] = [ $dst, 'a php container mount at a kernel or runtime path, which isn\'t scanned' ];
+			return;
+		}
+		if ( self::scanner_path( $dst ) ) {
+			$this->ee_entries[] = $unbindable;
+			return;
+		}
+		$this->extra_roots[] = $dst;
+		array_push( $this->binds, '--mount', "type=bind,src=$src,dst=$dst,readonly" );
+	}
+
+	/**
+	 * EE's stock New Relic socket volume, which every Linux site's php container has, exactly as EE creates it.
+	 *
+	 * @param array $mount docker inspect Mounts entry.
+	 *
+	 * @return bool
+	 */
+	protected static function ee_newrelic_mount( array $mount ) {
+		$volume = ( defined( 'GLOBAL_NEWRELIC_DAEMON' ) ? GLOBAL_NEWRELIC_DAEMON : 'global-newrelic-daemon' ) . '_newrelic_sock';
+
+		return isset( $mount['Destination'], $mount['Type'], $mount['Name'] ) && '/run/newrelic' === rtrim( $mount['Destination'], '/' )
+			&& 'volume' === $mount['Type'] && $volume === $mount['Name'];
+	}
+
+	/**
+	 * @param string $dst Mount destination.
+	 *
+	 * @return bool Whether it is at or below a kernel or runtime path, which the scanner doesn't get.
+	 */
+	protected static function runtime_path( $dst ) {
+		foreach ( [ '/dev', '/proc', '/sys', '/run', '/tmp' ] as $path ) {
+			if ( $dst === $path || 0 === strpos( $dst, "$path/" ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * @param string $dst Mount destination outside /var/www.
+	 *
+	 * @return bool Whether a bind there would hide what the scanner image runs from.
+	 */
+	protected static function scanner_path( $dst ) {
+		foreach ( [ '/usr/local', '/opt/compat-scanner', '/out', '/var/www', '/bin', '/sbin', '/lib', '/etc' ] as $path ) {
+			if ( 0 === strpos( $path . '/', rtrim( $dst, '/' ) . '/' ) ) {
+				return true;
+			}
+		}
+
+		return 0 === strpos( $dst, '/usr/local/' ) || 0 === strpos( $dst, '/opt/compat-scanner/' ) || 0 === strpos( $dst, '/out/' );
+	}
+
+	/**
+	 * @param string $path File name.
+	 *
+	 * @return bool Whether PHP-FPM would run it by its extension (the scanner's code extensions).
+	 */
+	protected static function code_name( $path ) {
+		return 1 === preg_match( '/\.(?:' . implode( '|', self::CODE_EXTENSIONS ) . ')$/i', $path );
+	}
+
+	/**
+	 * A disabled site has no container to read: with an override file its mounts are unknown.
+	 *
+	 * @param string $site_dir Site directory.
+	 */
+	protected function stopped_site_mounts( $site_dir ) {
+		$overrides = array_merge( [ "$site_dir/docker-compose-custom.yml" ], (array) glob( "$site_dir/user-docker-compose/*.{yml,yaml}", GLOB_BRACE ) );
+		foreach ( $overrides as $file ) {
+			if ( file_exists( $file ) ) {
+				$this->ee_entries[] = [ 'php container mounts', "they can't be read while the site is disabled; enable the site for a full result" ];
+				return;
+			}
+		}
+	}
+
+	/**
+	 * Settings on the php container's command line, a command other than its image's, or an ini path in its environment,
+	 * which this check can't follow.
+	 *
+	 * @param array      $config docker inspect Config.
+	 * @param array|null $image  image_config() of the container's image.
+	 */
+	protected function command_settings( array $config, $image ) {
+		$config += [
+			'Entrypoint' => [],
+			'Cmd'        => [],
+			'Env'        => [],
+		];
+		$args    = array_merge( (array) $config['Entrypoint'], (array) $config['Cmd'] );
+		// `-d short_open_tag` alone means on.
+		if ( preg_match_all( '/(?:^|\s)(?:-d|--define)(?:=|\s*)short_open_tag(=\S*)?(?=\s|$)/', implode( ' ', array_map( 'strval', $args ) ), $tags ) ) {
+			$this->short_open_tag['cmd'] = $this->short_tag_on( '' === end( $tags[1] ) ? '1' : substr( end( $tags[1] ), 1 ), false );
+		}
+		// Also inside one argument, as in `bash -lc "php-fpm -d …"`.
+		if ( preg_grep( '/(?:^|\s)(?:-[dcy]|--define|--php-ini|--fpm-config)/', array_map( 'strval', $args ) ) ) {
+			$this->settings[] = 'PHP settings on the php container\'s command line';
+		} elseif ( null === $image ) {
+			$this->settings[] = 'the php container\'s image couldn\'t be read, so its command and user can\'t be compared';
+		} elseif ( array_merge( (array) ( $image['Entrypoint'] ?? [] ), (array) ( $image['Cmd'] ?? [] ) ) !== $args ) {
+			// A wrapper script can set anything before PHP starts.
+			$this->settings[] = 'a command or entrypoint other than its image\'s on the php container';
+		}
+		foreach ( (array) $config['Env'] as $pair ) {
+			$name = strtok( (string) $pair, '=' );
+			if ( in_array( $name, [ 'PHPRC', 'PHP_INI_SCAN_DIR' ], true ) ) {
+				$this->settings[] = "$name in the php container's environment";
+			}
+		}
+	}
+
+	/**
+	 * @param string $image Image ID.
+	 *
+	 * @return array|null Its docker image inspect Config, or null when it can't be read.
+	 */
+	protected function image_config( $image ) {
+		$run    = $this->docker( [ 'docker', 'image', 'inspect', '--format', '{{json .Config}}', $image ], 60 );
+		$config = 0 === $run['code'] ? json_decode( trim( $run['stdout'] ), true ) : null;
+
+		return is_array( $config ) ? $config : null;
+	}
+
+	/**
+	 * The ini and FPM files PHP reads, named by where PHP sees them: a mount decides by its destination, whatever its host
+	 * name, and a file mounted into conf.d or php-fpm.d is listed there. PHP's conf.d scan loads dot-files too.
+	 *
+	 * @param string[] $mounts Host source by destination: /usr/local/etc and the mounts below it.
+	 *
+	 * @return string[] Host path by container path.
+	 */
+	protected static function php_config_files( array $mounts ) {
+		$files = [];
+		$top   = [
+			'/usr/local/etc/php/php.ini',
+			'/usr/local/etc/php/php-cli.ini',
+			'/usr/local/etc/php/php-fpm-fcgi.ini',
+			'/usr/local/etc/php-fpm.conf',
+		];
+		foreach ( $top as $file ) {
+			$files[ $file ] = self::config_host_path( $mounts, $file );
+		}
+		$dirs = [
+			'/usr/local/etc/php/conf.d' => '.ini',
+			'/usr/local/etc/php-fpm.d'  => '.conf',
+		];
+		foreach ( $dirs as $dir => $suffix ) {
+			$mounted = preg_grep( '#^' . preg_quote( $dir, '#' ) . '/[^/]+$#', array_keys( $mounts ) );
+			$names   = array_unique( array_merge( self::entries( self::config_host_path( $mounts, $dir ) ), array_map( 'basename', $mounted ) ) );
+			// PHP's conf.d scan and FPM's include glob both load in byte order.
+			sort( $names, SORT_STRING );
+			foreach ( $names as $name ) {
+				if ( substr( $name, -strlen( $suffix ) ) === $suffix ) {
+					$files[ "$dir/$name" ] = self::config_host_path( $mounts, "$dir/$name" );
+				}
+			}
+		}
+
+		return $files;
+	}
+
+	/**
+	 * @param string[] $mounts See php_config_files().
+	 * @param string   $path   Container path under /usr/local/etc.
+	 *
+	 * @return string Its host path, through the most specific mount holding it.
+	 */
+	protected static function config_host_path( array $mounts, $path ) {
+		$best = '/usr/local/etc';
+		foreach ( array_keys( $mounts ) as $dst ) {
+			if ( strlen( $dst ) > strlen( $best ) && ( $path === $dst || 0 === strpos( $path, "$dst/" ) ) ) {
+				$best = $dst;
+			}
+		}
+
+		return $mounts[ $best ] . substr( $path, strlen( $best ) );
+	}
+
+	/**
+	 * Collect the files PHP is told to load first or last (COMPAT_REQUIRE), and note the settings whose effect the scan
+	 * can't follow, from every ini and FPM file PHP reads, line by line.
+	 *
+	 * @param string[] $files php_config_files().
+	 */
+	protected function read_php_settings( array $files ) {
+		$this->require       = [];
+		$this->include_paths = [];
+		$this->fpm_pool      = '';
+		$this->pool_files    = array_filter(
+			$files,
+			function ( $path ) {
+				return 0 === strpos( $path, '/usr/local/etc/php-fpm.d/' );
+			},
+			ARRAY_FILTER_USE_KEY
+		);
+		// Each SAPI reads its own php-<sapi>.ini instead of php.ini when it exists.
+		$own = [
+			'ini' => '/usr/local/etc/php/php-cli.ini',
+			'fpm' => '/usr/local/etc/php/php-fpm-fcgi.ini',
+		];
+		$own = array_filter(
+			$own,
+			function ( $path ) use ( $files ) {
+				return is_file( $files[ $path ] ?? '' );
+			}
+		);
+		$this->short_open_tag = array_diff_key( $this->short_open_tag, $own );
+		foreach ( array_diff_key( $files, $this->pool_files ) as $path => $file ) {
+			// Settings other than short_open_tag count from every file: CLI and FPM both run the site's code.
+			$chains = [ 'ini', 'fpm' ];
+			$sapi   = array_search( $path, $own, true );
+			if ( false !== $sapi ) {
+				$chains = [ $sapi ];
+			} elseif ( '/usr/local/etc/php/php.ini' === $path ) {
+				$chains = array_diff( $chains, array_keys( $own ) );
+			}
+			$this->read_config_file( $path, $file, $chains );
+		}
+		// Those no stock include line read (none, or a changed include, which is reported) come last.
+		$this->read_pool_files();
+	}
+
+	/**
+	 * Read the php-fpm.d files where php-fpm.conf's stock include line names them.
+	 */
+	protected function read_pool_files() {
+		$files            = $this->pool_files;
+		$this->pool_files = [];
+		foreach ( $files as $path => $file ) {
+			$this->read_config_file( $path, $file );
+		}
+	}
+
+	/**
+	 * @param string   $path   Container path of an ini or FPM file.
+	 * @param string   $file   Its host path.
+	 * @param string[] $chains Whose ini chain an ini file is in: 'ini' (PHP CLI), 'fpm', or both.
+	 */
+	protected function read_config_file( $path, $file, array $chains = [ 'ini', 'fpm' ] ) {
+		// A link made inside the container (to a container path) doesn't lead to the same file here.
+		if ( is_link( $file ) && ! file_exists( $file ) ) {
+			$this->settings[] = 'a linked PHP config file this check can\'t follow';
+			return;
+		}
+		$fpm = '.conf' === substr( $path, -5 );
+		// PHP applies the rest of an ini file after a [PATH=] or [HOST=] header only there, even past another header.
+		$special = false;
+		$read    = self::each_line(
+			$file,
+			function ( $line ) use ( $fpm, &$special, $chains ) {
+				if ( null === $line ) {
+					$this->settings[] = 'a line too long to read in the PHP config';
+					return;
+				}
+				foreach ( explode( "\r", $line ) as $part ) {
+					$names = self::section_names( $part );
+					if ( self::opens_section( $part ) ) {
+						$this->settings[]                = 'a PHP config section header that spans lines';
+						$this->short_open_tag['section'] = true;
+					}
+					if ( $names ) {
+						// PHP-FPM takes [WWW] as the [www] pool.
+						$this->fpm_pool = $fpm ? strtolower( end( $names ) ) : $this->fpm_pool;
+						$special        = $special || ! $fpm && preg_grep( '/^(?:path|host)/i', $names );
+					}
+					$pool     = $fpm ? $this->fpm_pool : null;
+					$kind     = null === $pool ? 'ini' : 'fpm';
+					$settings = null === $names ? null : self::php_settings( $part, $kind );
+					// PCRE gives up on a line of thousands of headers (its JIT stack), which PHP still reads.
+					if ( null === $settings ) {
+						$this->settings[] = 'a line too long to read in the PHP config';
+						return;
+					}
+					$this->read_settings( $settings, $pool, $special, $chains );
+				}
+			}
+		);
+		if ( ! $read ) {
+			$this->settings[] = 'a PHP config file this check can\'t read';
+		}
+	}
+
+	/**
+	 * @param string $line One line of an ini or FPM file.
+	 *
+	 * @return string[]|null The names of the section headers it starts with, each joined from its parts as PHP does; null when PCRE fails.
+	 */
+	protected static function section_names( $line ) {
+		$part = '(?:' . self::INI_SECTION_PART . ')*+';
+		if ( false === preg_match_all( "/\\G(?:^\xEF\xBB\xBF)?[ \t]*\\[($part)\\]/", $line, $headers ) ) {
+			return null;
+		}
+		$names = [];
+		foreach ( $headers[1] as $header ) {
+			preg_match_all( '/' . self::INI_SECTION_PART . '/', $header, $parts );
+			$name = '';
+			foreach ( $parts[0] as $text ) {
+				if ( preg_match( '/^[ \t]*"(.*)"[ \t]*$/s', $text, $quoted ) ) {
+					// Inside double quotes PHP drops the backslash of \" \\ and \$ only.
+					$text = preg_replace( '/\\\\(["\\\\$])/', '$1', $quoted[1] );
+				} elseif ( "'" === $text[0] ) {
+					$text = substr( $text, 1, -1 );
+				}
+				$name .= $text;
+			}
+			$names[] = $name;
+		}
+
+		return $names;
+	}
+
+	/**
+	 * @param string $line One line of an ini or FPM file.
+	 *
+	 * @return bool Whether a section name's quote stays open at its end: PHP reads on into the next line, header and settings alike.
+	 */
+	protected static function opens_section( $line ) {
+		$part = '(?:' . self::INI_SECTION_PART . ')*+';
+
+		return 1 === preg_match( "/^(?:\xEF\xBB\xBF)?(?:[ \t]*+\[{$part}\])*+[ \t]*+\[{$part}[ \t]*+[\"']/", $line );
+	}
+
+	/**
+	 * @param array[]     $settings One line's settings, as php_settings() gives them.
+	 * @param string|null $pool     The FPM pool it is in, or null in an ini file.
+	 * @param bool        $special  Whether it is in an ini [PATH=] or [HOST=] section.
+	 * @param string[]    $chains   As read_config_file().
+	 */
+	protected function read_settings( array $settings, $pool, $special, array $chains ) {
+		foreach ( $settings as list( $key, $value, $quoted, $admin ) ) {
+			$on   = 'short_open_tag' === $key ? $this->short_tag_on( $value, $quoted ) : null;
+			$slot = $admin ? 'admin' : 'value';
+			if ( 'listen' === $key ) {
+				$this->short_open_tag['pools'][ $pool ]['listen'] = $value;
+			} elseif ( 'include' === $key && null !== $pool && in_array( $value, self::FPM_INCLUDES, true ) ) {
+				$this->read_pool_files();
+			} elseif ( 'short_open_tag' !== $key ) {
+				$this->php_setting( $key, $value, $quoted );
+			} elseif ( null !== $pool && ! array_key_exists( $slot, $this->short_open_tag['pools'][ $pool ] ?? [] ) ) {
+				// FPM keeps a pool's first value of a key, and its first admin value.
+				$this->short_open_tag['pools'][ $pool ][ $slot ] = $on;
+			} elseif ( null === $pool && ! $special ) {
+				foreach ( $chains as $chain ) {
+					$this->short_open_tag[ $chain ] = $on;
+				}
+			} elseif ( null === $pool && false !== $on ) {
+				// Off in a section keeps the site-wide value, which checks a superset there.
+				$this->short_open_tag['section'] = true;
+			}
+		}
+	}
+
+	/**
+	 * nginx's PHP_VALUE and PHP_ADMIN_VALUE are ini text PHP-FPM applies per request: one more ini source, which only adds.
+	 *
+	 * @param string $text The fastcgi_param's value.
+	 */
+	protected function read_php_value( $text ) {
+		// PHP's ini scanner ends a line at a bare \r too.
+		$text = str_replace( [ "\r\n", "\r" ], "\n", $text );
+		$settings = self::php_settings( $text, 'ini' );
+		// A variable where a key can stand, or text PCRE fails on, may hold any setting.
+		if ( null === $settings || preg_match( '/^[^=\n]*\$/m', $text ) ) {
+			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
+			$this->short_open_tag['section'] = true;
+			$this->include_paths[]           = '$';
+		}
+		foreach ( (array) $settings as list( $key, $value, $quoted ) ) {
+			if ( 'short_open_tag' !== $key ) {
+				$this->php_setting( $key, $value, $quoted );
+			} elseif ( false !== strpos( $value, '$' ) || false !== $this->short_tag_on( $value, $quoted ) ) {
+				// Only On counts: it holds just for the requests nginx sends it with, and on checks a superset.
+				$this->short_open_tag['section'] = true;
+			}
+		}
+	}
+
+	/**
+	 * @param string $address An nginx fastcgi_pass or upstream server, or an FPM listen value.
+	 *
+	 * @return string Its port, or the socket path without `unix:`, so both sides compare.
+	 */
+	protected static function listen_key( $address ) {
+		return preg_match( '/(?:^|:)(\d+)$/', $address, $m ) ? $m[1] : preg_replace( '/^unix:/', '', $address );
+	}
+
+	/**
+	 * @param string $value  A short_open_tag value as php_settings() or -d gives it.
+	 * @param bool   $quoted Whether it is one quoted string, which PHP takes as text.
+	 *
+	 * @return bool|null Whether PHP reads it as on (zend_ini_parse_bool()); null when PHP works it out first: a `${VAR}` from
+	 *                   an environment this check doesn't read, or an expression or constant (`0 | 1`, `E_ALL`), also listed.
+	 */
+	protected function short_tag_on( $value, $quoted ) {
+		if ( false !== strpos( $value, '${' ) ) {
+			return null;
+		}
+		if ( ! $quoted && ! preg_match( '/^(?:on|yes|true|off|no|false|none|null|-?\d+(?:\.\d+)?)?$/i', $value ) ) {
+			$this->settings[] = 'short_open_tag = ' . self::clean( $value );
+			return null;
+		}
+
+		return in_array( strtolower( $value ), [ 'on', 'yes', 'true' ], true ) || 0 !== (int) $value;
+	}
+
+	/**
+	 * FPM applies a pool's php_admin_* after its php_value/php_flag, and only an admin value keeps a .user.ini from changing it.
+	 *
+	 * @return bool[] [ short_open_tag as PHP-FPM ends up with it, whether it is an admin value ], or on and locked when PHP CLI has it on
+	 */
+	protected function short_open_tag() {
+		$tags = $this->short_open_tag;
+		// PHP CLI (wp-cli, cron) reads the ini files but no pool and no .user.ini; with no value there PHP's own default is on.
+		if ( false !== ( $tags['ini'] ?? true ) ) {
+			return [ true, true ];
+		}
+		// FPM's ini files with no value: PHP's own default, on.
+		$fpm   = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
+		$base  = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
+		$pools = array_filter(
+			$tags['pools'],
+			function ( $name ) {
+				return ! in_array( strtolower( $name ), [ '', 'global' ], true );
+			},
+			ARRAY_FILTER_USE_KEY
+		);
+		$site  = array_filter(
+			$pools,
+			function ( $pool ) {
+				return in_array( self::listen_key( $pool['listen'] ?? '' ), $this->fastcgi, true );
+			}
+		);
+		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
+		if ( ! $site || preg_grep( '/\$/', $this->fastcgi ) ) {
+			$site = $pools;
+		}
+		$each = [];
+		foreach ( $site as $pool ) {
+			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
+			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
+		}
+		$each = $each ?: [ [ $base, false ] ];
+		// Checked before array_unique(), which takes null for false.
+		$unknown = in_array( null, array_column( $each, 0 ), true );
+		$each    = array_unique( $each, SORT_REGULAR );
+
+		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
+	}
+
+	/**
+	 * @param string $key    Setting, lowercase.
+	 * @param string $value  Its value.
+	 * @param bool   $quoted Whether it was quoted.
+	 */
+	protected function php_setting( $key, $value, $quoted ) {
+		// Only bare keywords mean "nothing" to PHP; a quoted "none", or 0, is a file name.
+		$off = '' === $value || ! $quoted && in_array( strtolower( $value ), [ 'none', 'off', 'no', 'false', 'null' ], true );
+		switch ( $key ) {
+			case 'auto_prepend_file':
+			case 'auto_append_file':
+			case 'opcache.preload':
+				// A control character can't go into the scanner's environment.
+				if ( ! $off && preg_match( '/[' . self::CONTROL_CHARS . ']/', $value ) ) {
+					$this->settings[] = "a $key value this check can't pass to the scanner";
+				} elseif ( ! $off ) {
+					$this->require[] = $value;
+				}
+				return;
+			case 'include_path':
+				// Judged in read_nginx_roots(), once the path sent is known.
+				$this->include_paths = array_merge( $this->include_paths, explode( ':', $value ) );
+				return;
+			case 'include':
+				$changed = ! in_array( $value, self::FPM_INCLUDES, true );
+				break;
+			case 'security.limit_extensions':
+				// Empty lets PHP-FPM run any extension.
+				$extensions = preg_split( '/\s+/', strtolower( $value ), -1, PREG_SPLIT_NO_EMPTY );
+				$changed    = ! $extensions || array_diff( $extensions, preg_filter( '/^/', '.', self::CODE_EXTENSIONS ) );
+				break;
+			case 'user_ini.filename':
+				$changed = '' !== $value && '.user.ini' !== $value;
+				break;
+			case 'zend.multibyte':
+				$changed = ! $off && '0' !== $value;
+				break;
+			default:
+				// zend.script_encoding changes how PHP reads the source.
+				$changed = ! $off;
+		}
+		if ( $changed ) {
+			$this->settings[] = "$key = " . self::clean( $value );
+		}
+	}
+
+	/**
+	 * Calls $line with each line of a regular file, without its line break, or with null for a line longer than LINE_BYTES,
+	 * so no file size matters. FIFOs, devices and directories are never opened.
+	 *
+	 * @param string   $path File.
+	 * @param callable $line Called per line.
+	 *
+	 * @return bool False when it is a regular file that can't be opened.
+	 */
+	protected static function each_line( $path, callable $line ) {
+		if ( ! is_file( $path ) ) {
+			return true;
+		}
+		$handle = @fopen( $path, 'rb' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the return value.
+		if ( false === $handle ) {
+			return false;
+		}
+		$long = false;
+		while ( false !== ( $piece = fgets( $handle, self::LINE_BYTES ) ) ) {
+			$ends = "\n" === substr( $piece, -1 ) || feof( $handle );
+			if ( ! $ends ) {
+				$long = true;
+				continue;
+			}
+			$line( $long ? null : rtrim( $piece, "\r\n" ) );
+			$long = false;
+		}
+		// A last line of exactly LINE_BYTES - 1 bytes without a line break ends no piece above.
+		if ( $long ) {
+			$line( null );
+		}
+		fclose( $handle );
+
+		return true;
+	}
+
+	/**
+	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
+	 * or none when the record isn't a served root, config/nginx/ or an include_path names a releases/ folder, config/nginx/
+	 * includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the path sent's `current`.
+	 *
+	 * @param object $site_data Site record.
+	 *
+	 * @return array [ scan path hint (main.conf's first root, or the record's public directory), whether nginx was read for sure ]
+	 */
+	protected function read_nginx_roots( $site_data ) {
+		$this->fastcgi = [];
+
+		$roots     = [];
+		$params    = [];
+		$first     = null;
+		$releases  = false;
+		$paths     = [];
+		$dir       = $site_data->site_fs_path . '/config/nginx';
+		$files     = self::files_under( $dir, $outside );
+		$mounts    = $this->nginx_mounts( $dir );
+		$sure      = ! $outside;
+		$main_conf = realpath( "$dir/conf.d/main.conf" );
+		foreach ( $files as $file ) {
+			$main = $main_conf === $file;
+			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
+				continue;
+			}
+			$read = self::nginx_file(
+				$file,
+				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main, $dir, $files, $mounts ) {
+					foreach ( $args as $arg ) {
+						$releases = $releases || self::into_releases( $arg );
+					}
+					// A file outside config/nginx/ isn't read here, and may route PHP into any release.
+					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0], $dir, $files, $mounts ) );
+					$path = self::path_of( $name, $args );
+					if ( null !== $path ) {
+						$paths[] = [ $path, self::live_prefix( $path ) ];
+					}
+					// A `server` with an argument is an upstream's; `server {` has none.
+					if ( ( 'fastcgi_pass' === $name || 'server' === $name ) && isset( $args[0] ) ) {
+						$this->fastcgi[] = self::listen_key( $args[0] );
+					}
+					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'PHP_VALUE', 'PHP_ADMIN_VALUE' ], true ) ) {
+						$this->read_php_value( $args[1] );
+					}
+					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
+						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
+						if ( ! preg_match( self::NGINX_ROOT_VARS, $args[1] ) ) {
+							$params[] = self::container_path( $args[1] );
+						}
+						return;
+					}
+					// The Lua module reads these blocks itself, not as nginx directives.
+					$lua = '_by_lua_block' === substr( $name, -13 );
+					if ( $lua || ( ( 'root' === $name || 'alias' === $name ) && ( ! $plain || 1 !== count( $args ) ) ) ) {
+						$sure = false;
+						return;
+					}
+					if ( 'root' !== $name && 'alias' !== $name ) {
+						return;
+					}
+					$path   = self::container_path( $args[0] );
+					$in_www = null !== self::www_rel( $path );
+					// The scanner refuses a control character.
+					if ( self::odd_path( $path ) || ( $in_www && ( 'alias' === $name || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
+						$sure = false;
+					} elseif ( $in_www ) {
+						$roots[ $path ] = true;
+						$first          = $main && null === $first ? $path : $first;
+					}
+				}
+			);
+			$sure = $sure && $read;
+		}
+		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
+		foreach ( $params as $path ) {
+			$sure = $sure && null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) );
+		}
+
+		$db   = self::container_path( (string) $site_data->site_container_fs_path );
+		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
+		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
+		$sure = $sure && null !== $served;
+		if ( ! $sure ) {
+			// An unsure read may have missed where nginx passes PHP: then every pool counts.
+			$this->fastcgi = [];
+		}
+		foreach ( $this->include_paths as $entry ) {
+			$releases = $releases || self::into_releases( $entry );
+			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
+		}
+		$this->served = $sure ? $served : $db;
+		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
+		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
+		if ( $none ) {
+			$this->served = '';
+			$why          = "Couldn't read config/nginx/ of {$this->site} for sure";
+			if ( $sure ) {
+				$why = "The nginx or PHP config of {$this->site} has a path that can lead into another release";
+			}
+			EE::warning( "$why, so every release is checked." );
+		} elseif ( ! $sure ) {
+			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
+		} elseif ( $hint !== $db ) {
+			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
+		}
+
+		return [ $hint, $sure ];
+	}
+
+	/**
+	 * @param string   $name An nginx directive.
+	 * @param string[] $args Its arguments.
+	 *
+	 * @return string|null The container path of a root, alias or PHP script path that doesn't start with nginx's root variables.
+	 */
+	protected static function path_of( $name, array $args ) {
+		$script = 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true );
+		$value  = $script ? $args[1] : null;
+		if ( ( 'root' === $name || 'alias' === $name ) && isset( $args[0] ) ) {
+			$value = $args[0];
+		}
+
+		return null === $value || preg_match( self::NGINX_ROOT_VARS, $value ) ? null : self::container_path( $value );
+	}
+
+	/**
+	 * @param string $path A container path, maybe with variables.
+	 *
+	 * @return string|null The path with a trailing `/`, or its literal part before the first variable; '' when a `.` or `..`
+	 *                     segment or a leading variable can take it anywhere; null outside /var/www, where no site code is.
+	 */
+	protected static function live_prefix( $path ) {
+		// Also after a variable or outside /var/www: `..` can lead from anywhere into a release.
+		if ( preg_match( self::DOT_SEGMENT, $path ) ) {
+			return '';
+		}
+		$literal = strstr( $path, '$', true );
+		if ( false === $literal ) {
+			return null === self::www_rel( $path ) ? null : "$path/";
+		}
+		if ( '' === $literal || 0 === strpos( '/var/www/', $literal ) ) {
+			return '';
+		}
+		if ( 0 !== strpos( $literal, '/var/www/' ) ) {
+			return null;
+		}
+		// nginx's URI variables start with `/`, so they can't lengthen the last directory name.
+		$slash = preg_match( '#^[^$]*[^/$]\$\{?(?:fastcgi_script_name|uri|document_uri)(?!\w)#', $path ) ? '/' : '';
+
+		return $literal . $slash;
+	}
+
+	/**
+	 * @param string $entry One include_path entry.
+	 *
+	 * @return string|null As live_prefix(); a relative entry counts only with a variable or a `..`, which can leave the release.
+	 */
+	protected static function include_prefix( $entry ) {
+		$entry = trim( $entry );
+		if ( '' === $entry || '/' !== $entry[0] ) {
+			return preg_match( '#\$|(?:^|/)\.\.(?:/|$)#', $entry ) ? '' : null;
+		}
+
+		return self::live_prefix( self::container_path( $entry ) );
+	}
+
+	/**
+	 * @param array[] $paths [ path, live_prefix() ] of each root, script path and include_path entry.
+	 * @param string  $sent  The path to send as COMPAT_SERVED.
+	 *
+	 * @return bool Whether one of them can lead PHP out of the `current` link of $sent, into any release through another link too.
+	 */
+	protected function leaves_live( array $paths, $sent ) {
+		if ( ! preg_match( '#^(.*?/current)(?:/|$)#', $sent, $m ) ) {
+			return false;
+		}
+		foreach ( $paths as list( $path, $prefix ) ) {
+			if ( null !== $prefix && 0 !== strpos( $prefix, "$m[1]/" ) && ! $this->beside_releases( $path, $prefix, $m[1] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * A plain path outside `current` that exists and leads neither into nor above the folder `current` links into, such as
+	 * Deployer's shared/, reaches no release; anything else may.
+	 *
+	 * @param string $path   A root, script path or include_path entry.
+	 * @param string $prefix Its live_prefix().
+	 * @param string $live   The path sent up to its `current`.
+	 *
+	 * @return bool
+	 */
+	protected function beside_releases( $path, $prefix, $live ) {
+		if ( null === $this->code || false !== strpos( $path, '$' ) ) {
+			return false;
+		}
+		$real    = self::resolve_in( $this->code, (string) self::www_rel( rtrim( $prefix, '/' ) ) );
+		$release = self::resolve_in( $this->code, (string) self::www_rel( $live ) );
+		if ( null === $real || null === $release ) {
+			return false;
+		}
+		$releases = dirname( $release );
+
+		return 0 !== strpos( "$real/", "$releases/" ) && 0 !== strpos( "$releases/", "$real/" );
+	}
+
+	/**
+	 * @param string $value Any argument of an nginx directive.
+	 *
+	 * @return bool Whether it names a literal path into a releases/ folder under /var/www anywhere, as in a Lua block's text.
+	 */
+	protected static function into_releases( $value ) {
+		$path = preg_replace( '#/(?:\.?/)+#', '/', $value );
+
+		return 1 === preg_match( '#/var/www/(?:[^/\s$]+/)*releases(?:/|$|[^\w.-])#m', $path );
+	}
+
+	/**
+	 * @param string   $file   An nginx include's argument.
+	 * @param string   $dir    The site's config/nginx/.
+	 * @param string[] $files  files_under( $dir ).
+	 * @param string[] $mounts nginx_mounts( $dir ).
+	 *
+	 * @return bool Whether it can name a file that isn't read from config/nginx/.
+	 */
+	protected static function outside_nginx_conf( $file, $dir, array $files, array $mounts ) {
+		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
+		$path = preg_replace( '#/\.(?=/|$)#', '', self::container_path( $path ) );
+		if ( preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
+			return true;
+		}
+		// nginx globs with * ? [, and a missing plain include fails `nginx -t` unless a mount brings it in.
+		$literal = preg_replace( '/[*?[].*/s', '', $path );
+		if ( $literal === $path && ! in_array( realpath( $dir . substr( $path, strlen( self::NGINX_CONF ) ) ), $files, true ) ) {
+			return true;
+		}
+		foreach ( $mounts as $dst ) {
+			if ( 0 === strpos( "$dst/", $literal ) || 0 === strpos( $literal, "$dst/" ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * A mount below the nginx conf directory leaves only an empty mount point in config/nginx/, so its files aren't read.
+	 *
+	 * @param string $dir The site's config/nginx/.
+	 *
+	 * @return string[] Destinations of the nginx container's mounts, except where one brings in the same place in $dir.
+	 */
+	protected function nginx_mounts( $dir ) {
+		$site    = 'label=io.easyengine.site=' . $this->site;
+		$ps      = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
+		$ids     = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
+		$inspect = $ids ? $this->docker( array_merge( [ 'docker', 'inspect', '--format', '{{json .Mounts}}' ], $ids ), 60 ) : $ps;
+		$lists   = [];
+		foreach ( preg_split( '/\n/', trim( $inspect['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
+			$lists[] = json_decode( $line, true );
+		}
+		if ( 0 !== $ps['code'] || count( $lists ) !== count( $ids ) || in_array( null, $lists, true ) ) {
+			// Unknown mounts may hold any file nginx includes.
+			return [ self::NGINX_CONF ];
+		}
+		$dsts = [];
+		foreach ( $lists as $mounts ) {
+			foreach ( $mounts as $mount ) {
+				$dst = self::container_path( (string) ( $mount['Destination'] ?? '' ) );
+				$src = realpath( (string) ( $mount['Source'] ?? '' ) );
+				if ( false === $src || realpath( $dir . substr( $dst, strlen( self::NGINX_CONF ) ) ) !== $src ) {
+					$dsts[] = $dst;
+				}
+			}
+		}
+
+		return $dsts;
+	}
+
+	/**
+	 * @param string $path Path from an nginx file.
+	 *
+	 * @return bool Whether it holds a variable, or a `.` or `..` segment that can lead into /var/www from any path.
+	 */
+	protected static function odd_path( $path ) {
+		return false !== strpos( $path, '$' ) || preg_match( self::DOT_SEGMENT, $path );
+	}
+
+	/**
+	 * Calls $directive( name, args, plain ) for each directive and block of an nginx file, as nginx_directives() reads it.
+	 *
+	 * @param string   $path      File.
+	 * @param callable $directive Called per directive.
+	 *
+	 * @return bool Whether the whole file was read and nginx would accept its syntax.
+	 */
+	protected static function nginx_file( $path, callable $directive ) {
+		$state = [];
+		$ok    = true;
+		$read  = self::each_line(
+			$path,
+			function ( $line ) use ( &$state, &$ok, $directive ) {
+				$found = $ok && null !== $line ? self::nginx_directives( "$line\n", $state ) : null;
+				$ok    = null !== $found;
+				foreach ( (array) $found as list( $name, $args, $plain ) ) {
+					$directive( $name, $args, $plain );
+				}
+			}
+		);
+
+		return $read && $ok && null !== self::nginx_directives( null, $state );
+	}
+
+	/**
+	 * Tokenizes nginx config as ngx_conf_read_token() does, so quotes, escapes, `${}`, comments and multi-line values read alike.
+	 *
+	 * @param string|null $text  More of the file, or null at its end.
+	 * @param array       $state Carried from call to call; [] for a new file.
+	 *
+	 * @return array[]|null [ name, args, plain ] per statement ended by `;` or `{` (plain: name unquoted); null if nginx would refuse it.
+	 */
+	protected static function nginx_directives( $text, array &$state ) {
+		$state += [
+			'words'   => [],
+			'word'    => null,
+			'quote'   => '',
+			'plain'   => true,
+			'escape'  => false,
+			'var'     => false,
+			'space'   => false,
+			'comment' => false,
+		];
+		if ( null === $text ) {
+			return $state['words'] || null !== $state['word'] ? null : [];
+		}
+		// Locals: this loop runs once per byte of every file.
+		list( 'words' => $words, 'word' => $word, 'quote' => $quote, 'plain' => $plain ) = $state;
+		list( 'escape' => $escape, 'var' => $var, 'space' => $space, 'comment' => $comment ) = $state;
+		$found = [];
+		for ( $i = 0, $n = strlen( $text ); $i < $n; $i++ ) {
+			$c     = $text[ $i ];
+			$blank = ' ' === $c || "\t" === $c || "\n" === $c || "\r" === $c;
+			$end   = ';' === $c || '{' === $c;
+			if ( $comment ) {
+				$comment = "\n" !== $c;
+				continue;
+			}
+			if ( $escape ) {
+				$escape = false;
+				$word  .= $c;
+				continue;
+			}
+			if ( $space ) {
+				// After a closing quote only a blank, `;`, `{` or `)` may follow.
+				if ( ! $blank && ! $end && ')' !== $c ) {
+					return null;
+				}
+				$space = false;
+			}
+			// After a closing quote $word is null, so a `)` there starts a word, as in nginx.
+			if ( null === $word ) {
+				if ( $blank ) {
+					continue;
+				}
+				if ( ( $end && ! $words ) || ( '}' === $c && $words ) ) {
+					return null;
+				}
+				if ( '#' === $c ) {
+					$comment = true;
+				} elseif ( '"' === $c || "'" === $c ) {
+					$quote = $c;
+					$word  = '';
+				} elseif ( ! $end && '}' !== $c ) {
+					$word   = $c;
+					$escape = '\\' === $c;
+					$var    = '$' === $c;
+				}
+				if ( ! $end ) {
+					continue;
+				}
+			} else {
+				if ( '{' === $c && $var ) {
+					$word .= $c;
+					continue;
+				}
+				$var    = '$' === $c;
+				$escape = '\\' === $c;
+				if ( $escape || ( '' !== $quote ? $c !== $quote : ! $blank && ! $end ) ) {
+					$word .= $c;
+					continue;
+				}
+				$plain   = $plain && ( $words || ( '' === $quote && false === strpos( $word, '\\' ) ) );
+				$words[] = preg_replace_callback( '/\\\\(["\'\\\\tnr])/', [ __CLASS__, 'nginx_unescape' ], $word );
+				$word    = null;
+				$space   = '' !== $quote;
+				$quote   = '';
+				if ( $space || ! $end ) {
+					continue;
+				}
+			}
+			if ( $end ) {
+				$found[] = [ array_shift( $words ), $words, $plain ];
+				$words   = [];
+				$plain   = true;
+			}
+		}
+		$state = compact( 'words', 'word', 'quote', 'plain', 'escape', 'var', 'space', 'comment' );
+
+		return $found;
+	}
+
+	/**
+	 * @param string[] $m Match of a backslash and the character after it.
+	 *
+	 * @return string What nginx makes of it.
+	 */
+	protected static function nginx_unescape( array $m ) {
+		$map = [
+			't' => "\t",
+			'n' => "\n",
+			'r' => "\r",
+		];
+
+		return isset( $map[ $m[1] ] ) ? $map[ $m[1] ] : $m[1];
+	}
+
+	/**
+	 * @param string $file A file named admin-tools.conf.
+	 *
+	 * @return bool Whether it is EE's own, whose root serves only /ee-admin/.
+	 */
+	protected static function is_ee_admin_tools( $file ) {
+		if ( filesize( $file ) > 2 * strlen( self::ADMIN_TOOLS_CONF ) ) {
+			return false;
+		}
+		$text = (string) file_get_contents( $file );
+
+		return self::ADMIN_TOOLS_CONF === str_replace( "\r\n", "\n", $text );
+	}
+
+	/**
+	 * @param string $dir Directory.
+	 *
+	 * @return string[] Its entries without . and ..; none when it is missing or unreadable.
+	 */
+	protected static function entries( $dir ) {
+		$names = is_dir( $dir ) ? scandir( $dir ) : false;
+
+		return false === $names ? [] : array_values( array_diff( $names, [ '.', '..' ] ) );
+	}
+
+	/**
+	 * @param string $dir     Directory.
+	 * @param bool   $outside Set when a link below it leads out of it; that target is the nginx container's, not the host's.
+	 *
+	 * @return string[] Real paths of the regular files below it, links inside it followed, each directory once.
+	 */
+	protected static function files_under( $dir, &$outside = false ) {
+		$base    = realpath( $dir );
+		$files   = [];
+		$todo    = false === $base ? [] : [ $base ];
+		$seen    = [];
+		$outside = false;
+		while ( $todo ) {
+			$current = array_pop( $todo );
+			foreach ( self::entries( $current ) as $name ) {
+				$real = realpath( "$current/$name" );
+				if ( false === $real ) {
+					// A dangling link usually leads into the nginx container: not the host's, so not sure either.
+					$outside = $outside || is_link( "$current/$name" );
+					continue;
+				}
+				if ( isset( $seen[ $real ] ) ) {
+					continue;
+				}
+				$seen[ $real ] = true;
+				if ( $real !== $base && 0 !== strpos( $real, "$base/" ) ) {
+					$outside = true;
+				} elseif ( is_dir( $real ) ) {
+					$todo[] = $real;
+				} elseif ( is_file( $real ) ) {
+					$files[] = $real;
+				}
+			}
+		}
+
+		return $files;
+	}
+
+	/**
+	 * @param string $path Container path.
+	 *
+	 * @return string|null It relative to /var/www ('' for /var/www itself), or null outside /var/www.
+	 */
+	protected static function www_rel( $path ) {
+		if ( '/var/www' === $path ) {
+			return '';
+		}
+
+		return 0 === strpos( $path, '/var/www/' ) ? substr( $path, strlen( '/var/www/' ) ) : null;
+	}
+
+	/**
+	 * @param string $path Container path as nginx or EE's record writes it.
+	 *
+	 * @return string It with repeated and trailing slashes dropped.
+	 */
+	protected static function container_path( $path ) {
+		$path = rtrim( preg_replace( '#/+#', '/', $path ), '/' );
+
+		return '' === $path ? '/' : $path;
+	}
+
+	/**
+	 * Where WordPress probably is, read from the host: the first candidate holding wp-settings.php and wp-includes/. The
+	 * scanner checks it again in its own view; with none, the served root is passed and every install found is judged.
+	 *
+	 * @param string $code Real path of the site's app/.
+	 * @param string $rel  Served root relative to app/.
+	 *
+	 * @return string The WordPress root relative to app/.
+	 */
+	protected function wordpress_hint( $code, $rel ) {
+		$loader = self::index_loader( (string) self::resolve_in( $code, "$rel/index.php" ) );
+		$cli    = $this->wp_cli_path( $code, $rel );
+		foreach ( [ $rel, null === $loader ? null : "$rel/$loader", "$rel/current", $cli ] as $candidate ) {
+			$candidate = null === $candidate ? '' : trim( preg_replace( [ '#/+#', '#(?<=^|/)\./#' ], [ '/', '' ], $candidate ), '/' );
+			// The scanner refuses a path with `.` or `..` segments or control characters; such a root is judged as another install.
+			if ( '' === $candidate || preg_match( '#(?:^|/)\.\.?(?:/|$)|[' . self::CONTROL_CHARS . ']#', $candidate ) ) {
+				continue;
+			}
+			$settings = self::resolve_in( $code, "$candidate/wp-settings.php" );
+			if ( null !== $settings && is_file( $settings ) && is_dir( dirname( $settings ) . '/wp-includes' ) ) {
+				return $candidate;
+			}
+		}
+
+		return $rel;
+	}
+
+	/**
+	 * @param string $index Real path of the served index.php.
+	 *
+	 * @return string|null The directory its first literal wp-blog-header.php require names, relative to it.
+	 */
+	protected static function index_loader( $index ) {
+		$dir = null;
+		self::each_line(
+			$index,
+			function ( $line ) use ( &$dir ) {
+				// `__DIR__ . '/x/wp-blog-header.php'`, `dirname( __FILE__ ) . '/x/…'` or `'./x/…'`.
+				$base    = '(?:__DIR__|dirname\(\s*__FILE__\s*\))\s*\.\s*[\'"]/?|[\'"]\./';
+				$pattern = '#(?:' . $base . ')((?:[^\'"]*/)?)wp-blog-header\.php[\'"]#';
+				if ( null === $dir && null !== $line && preg_match( $pattern, $line, $m ) ) {
+					$dir = rtrim( $m[1], '/' );
+				}
+			}
+		);
+
+		return $dir;
+	}
+
+	/**
+	 * @param string $code Real path of the site's app/.
+	 * @param string $dir  Directory relative to app/ whose wp-cli.yml is read.
+	 *
+	 * @return string|null Its `path:` relative to app/, when that stays inside /var/www.
+	 */
+	protected function wp_cli_path( $code, $dir ) {
+		$path = null;
+		self::each_line(
+			(string) self::resolve_in( $code, "$dir/wp-cli.yml" ),
+			function ( $line ) use ( &$path ) {
+				if ( null === $path && null !== $line && preg_match( '/^path:[ \t]*([\'"]?)([^\'"]+?)\1[ \t]*$/', $line, $m ) ) {
+					$path = $m[2];
+				}
+			}
+		);
+		if ( null === $path ) {
+			return null;
+		}
+		if ( '/' !== $path[0] ) {
+			return "$dir/$path";
+		}
+
+		return self::www_rel( rtrim( $path, '/' ) );
+	}
+
+	/**
+	 * Whether a `current` link in this directory leads into a real releases/ beside it: nginx serving it serves every release.
+	 *
+	 * @param string $code Real path of the site's app/.
+	 * @param string $rel  Directory relative to app/.
+	 *
+	 * @return bool
+	 */
+	protected static function release_layout_in( $code, $rel ) {
+		$base = self::resolve_in( $code, $rel );
+		$live = self::resolve_in( $code, ltrim( "$rel/current", '/' ) );
+		if ( null === $base || null === $live || ! is_link( "$base/current" ) ) {
+			return false;
+		}
+
+		return is_dir( $live ) && dirname( $live ) === "$base/releases";
+	}
+
+	/**
+	 * --cancel: stop the site's running check or estimate, wait until it has let go of the site lock, then remove what a
+	 * killed check left in the temporary directory.
 	 *
 	 * @param object $site_data Site record.
 	 *
 	 * @return array 'doc' (cancelled, not_running or tool_error) and 'report' (always null).
 	 */
 	protected function run_cancel( $site_data ) {
-
-		$parent = $this->temp_parent();
-		if ( null === $parent ) {
-			return $this->doc( 'tool_error', 'could not create the temporary directory' );
-		}
-		$name    = 'ee-php-compat-' . $this->site;
-		$marker  = $this->cancel_path( $parent );
-		$stopped = false;
+		$site_dir = $site_data->site_fs_path;
+		$parent   = $this->temp_parent();
+		$marker   = null === $parent ? null : $this->cancel_path( $parent );
 		if ( null === $marker ) {
 			return $this->doc( 'tool_error', 'could not create the temporary directory' );
 		}
-		if ( ! $this->hold_cancel_guard( $marker ) ) {
-			return $this->doc( 'tool_error', 'another cancel of the site is still running' );
-		}
-
-		$locked = $this->lock_site( $site_data->site_fs_path );
-		if ( ! $locked && $this->restore_running( $site_data->site_fs_path ) ) {
-			// No check runs during a restore: nothing to stop, and no request to leave.
+		if ( $this->restore_running( $site_dir ) ) {
 			return $this->doc( 'tool_error', 'a restore of the site is running' );
 		}
+		// Also stops a check still before its container; each --cancel adds its own token, so only those a check took say cancelled.
+		$token   = bin2hex( random_bytes( 8 ) );
+		$written = self::with_request_lock(
+			$marker,
+			function () use ( $marker, $token ) {
+				// Else the token left would get this run's fresh mtime and stop the next check.
+				self::drop_stale_request( $marker );
+
+				return @file_put_contents( $marker, "$token\n", FILE_APPEND ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- tool_error.
+			}
+		);
+		if ( ! $written ) {
+			return $this->doc( 'tool_error', 'could not write the cancel request' );
+		}
+		$this->own_request                 = [ $marker, $site_dir, $token ];
+		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, true );
 		if ( ! $locked ) {
-			// A scan holds the lock: ask it to stop, then wait until it has removed its container, cleaned up and let go.
-			$token = $this->request_cancel( $marker );
-			if ( null === $token ) {
-				return $this->doc( 'tool_error', 'could not write the cancel request' );
-			}
-			$grace  = min( self::CANCEL_GRACE, $this->cancel_wait() );
-			$locked = $this->wait_for_site_lock( $site_data->site_fs_path, $grace );
-			if ( ! $locked ) {
-				// Untaken: a frozen scan holds the lock. The id is read
-				// first: no scan starts a container while the request stays, so a later scan's container is never this id.
-				$id = $this->running_container_id( $name );
-				if ( null !== $id && $token === $this->read_cancel( $marker ) ) {
-					$stopped = 0 === $this->docker( [ 'docker', 'rm', '-f', $id ], 60 )['code'];
-				}
-			}
-			if ( ! $locked && ! $this->wait_for_site_lock( $site_data->site_fs_path, $this->cancel_wait() - $grace ) ) {
-				// The request stays: the scan still reports cancelled when it gets to it.
-				return $this->doc( 'tool_error', 'the running check did not stop within ' . $this->cancel_wait() . ' s' );
-			}
-			if ( $token === $this->read_cancel( $marker ) ) {
-				// The scan finished without seeing the request.
-				@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			} else {
-				// The scan removed it when it stopped.
-				$stopped = true;
-			}
-		} elseif ( null !== $this->lock ) {
-			// No scan runs: a request no scan picked up is stale.
-			@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			// The request stays: the check still reports cancelled when it gets to it.
+			return $this->doc( 'tool_error', is_string( $stopped ) ? $stopped : 'the running check did not stop within ' . $this->cancel_wait() . ' s' );
+		}
+		// A check that stopped for the request added it to .taken, even before this run tried the lock.
+		$took  = (string) @file_get_contents( "$marker.taken" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+		$taken = 1 === preg_match( "/^$token$/m", $took );
+		self::drop_token( $marker, $token );
+		if ( is_string( $stopped ) ) {
+			return $this->doc( 'tool_error', $stopped );
+		}
+		// Without the lock a live check may still own the directory.
+		if ( null !== $this->lock ) {
+			$this->remove_site_temp( $parent );
 		}
 
-		// With the lock, a container or directory left now belongs to a killed run, the same leftovers a scan clears first.
-		$status = $this->container_status( $name );
-		if ( false !== $status ) {
-			if ( null === $this->lock && 'running' === $status ) {
-				// Without a lock a scan may still be live: let it report cancelled.
-				$this->request_cancel( $marker );
-			}
-			if ( ! $this->container_gone( $name ) ) {
-				return $this->doc( 'tool_error', "could not remove the container $name" );
-			}
-			$stopped = $stopped || 'running' === $status;
-		}
-		$site_dir = "$parent/{$this->site}";
-		if ( null !== $this->lock && ( file_exists( $site_dir ) || is_link( $site_dir ) ) ) {
-			if ( $this->own_dir( $site_dir ) ) {
-				$this->remove_leftovers( $site_dir );
-				@rmdir( $site_dir ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- an entry that couldn't be removed keeps it.
-			} else {
-				EE::debug( "Leaving $site_dir alone: not a directory of this user with mode 0700." );
-			}
-		}
-
-		return $this->doc( $stopped ? 'cancelled' : 'not_running' );
+		return $this->doc( $stopped || $taken ? 'cancelled' : 'not_running' );
 	}
 
 	/**
-	 * Beside the estimate locks, outside the per-site directory a scan clears; a site name never starts with a dot.
+	 * Remove the site's check and estimate containers, then wait until a stopped check lets go of the site lock.
+	 *
+	 * @param string $site_dir Site directory.
+	 * @param bool   $stop     Whether to look for containers at all.
+	 *
+	 * @return array [ stop_containers() result, whether this run holds the lock now ]
+	 */
+	protected function stop_site_check( $site_dir, $stop ) {
+		$stopped = $stop ? $this->stop_containers() : false;
+
+		return [ $stopped, $this->lock_site( $site_dir ) || $this->wait_for_site_lock( $site_dir, $this->cancel_wait() ) ];
+	}
+
+	/**
+	 * Remove the site's scan container and its estimate containers, running or left by a killed run.
+	 *
+	 * @return bool|string Whether one of them was running, or why one couldn't be removed.
+	 */
+	protected function stop_containers() {
+		$name   = $this->container_name();
+		$status = $this->container_status( $name, $id );
+		if ( 'unknown' === $status ) {
+			return "could not check the container $name";
+		}
+		// By ID: the check seen here may end meanwhile, and a new one start under the same name.
+		if ( false !== $status && ! $this->container_gone( $id ) ) {
+			return "could not remove the container $name";
+		}
+		$running = 'running' === $status;
+		$label   = 'label=' . self::ESTIMATE_SITE_LABEL . '=' . $this->site;
+		$ps      = $this->docker( [ 'docker', 'ps', '-a', '--no-trunc', '--format', '{{.ID}} {{.State}}', '--filter', $label ], 60 );
+		if ( 0 !== $ps['code'] ) {
+			return 'could not list the estimate containers of the site';
+		}
+		foreach ( preg_split( '/\n/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
+			list( $id, $state ) = explode( ' ', "$line ", 2 );
+			$rm                 = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
+			// --rm may have removed it in the meantime.
+			if ( 0 !== $rm['code'] && ! preg_match( '/no such container/i', $rm['stderr'] ) ) {
+				return 'could not remove the estimate container ' . self::clean( $id );
+			}
+			$running = $running || 'running' === trim( $state );
+		}
+
+		return $running;
+	}
+
+	/**
+	 * Outside the per-site directory a scan clears; a site name never starts with a dot.
 	 *
 	 * @param string $parent temp_parent().
 	 *
-	 * @return string|null
+	 * @return string|null The site's cancel request file.
 	 */
 	protected function cancel_path( $parent ) {
-		return $this->control_path( $parent, 'cancel' );
+		return $this->own_dir( "$parent/.cancel" ) ? "$parent/.cancel/{$this->site}" : null;
 	}
 
 	/**
-	 * A per-site control file, one directory per kind, so no site name can collide with another site's file of another kind.
-	 *
-	 * @param string $parent temp_parent().
-	 * @param string $kind   cancel, cancel-lock or estimate-lock.
-	 *
-	 * @return string|null
+	 * With the site lock, watch its cancel request.
 	 */
-	protected function control_path( $parent, $kind ) {
-		return $this->own_dir( "$parent/.$kind" ) ? "$parent/.$kind/{$this->site}" : null;
-	}
-
-	/**
-	 * @param string $marker cancel_path().
-	 *
-	 * @return string The guard file of that request.
-	 */
-	protected static function guard_path( $marker ) {
-		return dirname( $marker, 2 ) . '/.cancel-lock/' . basename( $marker );
-	}
-
-	/**
-	 * Held from before --cancel writes its request until it ends, so no scan clears that request as stale. Exclusive: a second
-	 * --cancel waits for the first, so it never replaces a request the first still waits on.
-	 *
-	 * @param string $marker cancel_path().
-	 *
-	 * @return bool False when another --cancel still holds it after twice cancel_wait() (e.g. stuck on a hung docker).
-	 */
-	protected function hold_cancel_guard( $marker ) {
-		$guard = $this->own_dir( dirname( self::guard_path( $marker ) ) ) ? @fopen( self::guard_path( $marker ), 'ce' ) : false; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- handled below.
-		if ( false === $guard ) {
-			return true;
-		}
-		// Polled, so signals still reach the handlers.
-		$until = microtime( true ) + 2 * $this->cancel_wait();
-		while ( ! flock( $guard, LOCK_EX | LOCK_NB, $would_block ) ) {
-			if ( ! $would_block ) {
-				fclose( $guard );
-				return true;
-			}
-			if ( microtime( true ) >= $until ) {
-				fclose( $guard );
-				return false;
-			}
-			usleep( 100000 );
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
-		}
-		$this->cancel_guard = $guard;
-
-		return true;
-	}
-
-	/**
-	 * With the site lock: remove a request no --cancel waits on any more (its scan was killed, or the cancel gave up or was killed).
-	 * A request of a waiting --cancel is for this scan, even one written for a scan that ended just before this one started.
-	 */
-	protected function clear_stale_cancel() {
-		// Not created here: a --cancel creates it before its request, so while it is missing any request is a live one.
-		$guard = @fopen( self::guard_path( $this->cancel_marker ), 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- missing is handled.
-		if ( false === $guard ) {
+	protected function watch_cancel() {
+		$parent              = $this->temp_parent();
+		$this->cancel_marker = null === $parent ? null : $this->cancel_path( $parent );
+		if ( null === $this->cancel_marker ) {
 			return;
 		}
-		if ( flock( $guard, LOCK_EX | LOCK_NB, $would_block ) || ! $would_block ) {
-			// Removed under the exclusive lock, so a --cancel starting now writes its request after this.
-			@unlink( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
-		}
-		fclose( $guard );
+		$marker = $this->cancel_marker;
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker ) {
+				self::drop_stale_request( $marker );
+			}
+		);
 	}
 
 	/**
-	 * @param string $marker cancel_path().
+	 * A request younger than twice CANCEL_WAIT may come from a --cancel that is still waiting, even one sent just before a
+	 * check took the lock, so only an older one is dropped as stale. Called with the request lock held.
 	 *
-	 * @return string|null This request's token, or null when it couldn't be written.
-	 */
-	protected function request_cancel( $marker ) {
-		$token = bin2hex( random_bytes( 8 ) );
-		// A leading dot: never a site name.
-		$tmp = dirname( $marker ) . '/.' . basename( $marker ) . ".$token";
-		if ( false === @file_put_contents( $tmp, $token ) || ! @rename( $tmp, $marker ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported as tool_error.
-			@unlink( $tmp ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			return null;
-		}
-
-		return $token;
-	}
-
-	/**
 	 * @param string $marker cancel_path().
-	 *
-	 * @return string|null The pending request's token.
 	 */
-	protected function read_cancel( $marker ) {
+	protected static function drop_stale_request( $marker ) {
 		clearstatcache( true, $marker );
-		$token = @file_get_contents( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- missing means none.
-
-		return false === $token ? null : $token;
+		$written = @filemtime( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+		if ( false !== $written && time() - $written > 2 * self::CANCEL_WAIT ) {
+			@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+		}
 	}
 
 	/**
-	 * @return bool Whether --cancel asked this scan to stop.
+	 * Runs $job holding the lock every write, take and stale drop of a cancel request holds, so no token goes to a file already gone.
+	 *
+	 * @param string   $marker cancel_path().
+	 * @param callable $job    Called with the lock held.
+	 *
+	 * @return mixed What $job returns.
+	 */
+	protected static function with_request_lock( $marker, callable $job ) {
+		$dir = @fopen( dirname( $marker ), 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unlocked then.
+		if ( false !== $dir ) {
+			flock( $dir, LOCK_EX );
+		}
+		$result = $job();
+		if ( false !== $dir ) {
+			fclose( $dir );
+		}
+
+		return $result;
+	}
+
+	/**
+	 * Remove this run's token from the cancel request, so a token another --cancel wrote since stays for the next check.
+	 *
+	 * @param string      $marker cancel_path().
+	 * @param string|null $token  This run's token; null (a delete) removes the whole request.
+	 */
+	protected static function drop_token( $marker, $token ) {
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker, $token ) {
+				$tokens = (string) @file_get_contents( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually taken.
+				$rest   = null === $token ? '' : str_replace( "$token\n", '', $tokens );
+				// An empty file is a request too, so none is left behind.
+				if ( '' === $rest ) {
+					@unlink( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				} elseif ( $rest !== $tokens ) {
+					@file_put_contents( $marker, $rest ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+				}
+			}
+		);
+	}
+
+	/**
+	 * @return bool Whether --cancel asked this run to stop.
 	 */
 	protected function cancel_requested() {
 		if ( null === $this->cancel_marker ) {
@@ -957,15 +2277,33 @@ SH;
 	}
 
 	/**
-	 * The scan's result once cancelled; removing the request tells the waiting --cancel that this scan stopped for it.
+	 * The run's result once cancelled; taking the request tells the waiting --cancel that this run stopped for it.
 	 *
 	 * @return array 'doc' and 'report'.
 	 */
 	protected function cancelled() {
-		@unlink( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-		$this->cancel_marker = null;
+		$this->take_request();
 
 		return $this->doc( 'cancelled' );
+	}
+
+	/**
+	 * Add the tokens of the cancel request this run stopped for to .taken: each waiting --cancel whose token is in it reads that as "stopped".
+	 */
+	protected function take_request() {
+		$marker = $this->cancel_marker;
+		self::with_request_lock(
+			$marker,
+			function () use ( $marker ) {
+				$tokens = @file_get_contents( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- may be taken.
+				// Appended, so tokens a --cancel hasn't read yet stay.
+				if ( false !== $tokens && @unlink( $marker ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+					// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unwritten, the waiting --cancel says not_running.
+					@file_put_contents( "$marker.taken", $tokens, FILE_APPEND );
+				}
+			}
+		);
+		$this->cancel_marker = null;
 	}
 
 	/**
@@ -978,9 +2316,7 @@ SH;
 		$until = microtime( true ) + $seconds;
 		do {
 			usleep( 100000 );
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
+			$this->dispatch_signals();
 			if ( $this->lock_site( $site_fs_path ) ) {
 				return true;
 			}
@@ -990,7 +2326,18 @@ SH;
 	}
 
 	/**
-	 * @return int Seconds.
+	 * Let SIGTERM and SIGINT reach the command's handlers while this process polls.
+	 */
+	protected function dispatch_signals() {
+		// The site command's dispatcher calls pcntl too, which a PHP without the extension lacks.
+		if ( ! function_exists( 'pcntl_signal_dispatch' ) ) {
+			return;
+		}
+		null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
+	}
+
+	/**
+	 * @return int Seconds; tests wait less.
 	 */
 	protected function cancel_wait() {
 		return self::CANCEL_WAIT;
@@ -1009,36 +2356,45 @@ SH;
 	 * @return string[]
 	 */
 	public function docker_run_args( $mode, $image, $site_data, $code, $out = null, $timeout = null ) {
+		list( $short_open_tag, $locked ) = $this->short_open_tag();
 		// No --sig-proxy: the client would pass a terminal's SIGHUP on to the scanner.
 		$args = [ 'docker', 'run', '--rm', '--init', '--sig-proxy=false' ];
 		if ( 'scan' === $mode ) {
-			array_push( $args, '--name', 'ee-php-compat-' . $this->site );
+			array_push( $args, '--name', $this->container_name() );
 		}
 		// No log driver: the daemon would otherwise keep its own unbounded copy of the container's stdout.
 		array_push(
 			$args,
 			'--network', 'none', '--log-driver', 'none', '--read-only', '--tmpfs', '/tmp:size=64m',
 			'--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '64',
-			'--memory', '1g', '--memory-swap', '1g', '--cpus', '1', '--cpu-shares', '256',
+			'--memory', '2g', '--memory-swap', '2g', '--cpus', '1', '--cpu-shares', '256',
 			'--ulimit', 'core=0',
 			'--user', '33:33',
 			// The scanner stops at the same report size EE accepts.
 			'-e', 'COMPAT_SITE=' . $this->site, '-e', 'COMPAT_IMAGE=' . $image, '-e', 'COMPAT_REPORT_MAX=' . self::REPORT_MAX,
+			// Always with `=`: an empty value means "none", while a bare name would pass EE's own environment.
+			'-e', 'COMPAT_SERVED=' . $this->served,
+			'-e', 'COMPAT_REQUIRE=' . implode( "\n", $this->require ),
+			'-e', 'COMPAT_EXTRA_ROOTS=' . implode( "\n", $this->extra_roots ),
+			'-e', 'COMPAT_WP_SUPPORTED=' . implode( ',', self::supported_branches( $this->target ) ),
+			'-e', 'COMPAT_SHORT_OPEN_TAG=' . (int) $short_open_tag,
+			'-e', 'COMPAT_SHORT_OPEN_TAG_LOCKED=' . (int) $locked,
 			'--mount', "type=bind,src=$code,dst=/var/www,readonly"
 		);
 		if ( 'estimate' === $mode && null !== $this->estimate_label ) {
 			// The site label lets `ee site delete` stop a running estimate.
-			array_push( $args, '--label', 'ee-php-compat-estimate=' . $this->estimate_label, '--label', 'ee-php-compat-estimate-site=' . $this->site );
+			array_push( $args, '--label', 'ee-php-compat-estimate=' . $this->estimate_label, '--label', self::ESTIMATE_SITE_LABEL . '=' . $this->site );
 		}
 		if ( 'estimate' === $mode ) {
 			// The byte model misses PHPCS's per-file cost on dense many-file trees (2x short seen): more per batch, wider top end.
-			array_push( $args, '-e', 'COMPAT_SECONDS_PER_BATCH=' . self::ESTIMATE_SECONDS_PER_BATCH, '-e', 'COMPAT_HIGH_FACTOR=' . self::ESTIMATE_HIGH_FACTOR );
+			array_push( $args, '-e', 'COMPAT_SECONDS_PER_BATCH=' . self::ESTIMATE_SECONDS_PER_BATCH );
+			array_push( $args, '-e', 'COMPAT_HIGH_FACTOR=' . self::ESTIMATE_HIGH_FACTOR );
 		}
-		$args = array_merge( $args, $this->extra_mounts );
+		$args = array_merge( $args, $this->binds );
 		if ( 'scan' === $mode ) {
 			array_push( $args, '--mount', "type=bind,src=$out,dst=/out" );
 		}
-		array_push( $args, $image, $mode, $site_data->site_type, null !== $this->scan_path ? $this->scan_path : $site_data->site_container_fs_path, $this->target );
+		array_push( $args, $image, $mode, $site_data->site_type, $this->scan_path, $this->target );
 		if ( 'scan' === $mode ) {
 			$args[] = (string) $timeout;
 		}
@@ -1081,2152 +2437,45 @@ SH;
 	}
 
 	/**
-	 * Picks the scanner's path argument from the root nginx serves, and gives no verdict unless this check recognises the
-	 * whole layout (INTERFACE.md, "Allowlist (v4.16.0 r3)" and its revision): anything else is tool_error with the reason.
-	 *
-	 * @param object $site_data Site record.
-	 * @param string $code      Real path of the site's app/.
-	 *
-	 * @return array|null tool_error result, or null with $this->scan_path set.
-	 */
-	protected function resolve_layout( $site_data, $code ) {
-		$this->nginx_conf = $site_data->site_fs_path . self::NGINX_CONF;
-		$this->wp_layout  = false;
-		$served           = $this->served_root( $site_data );
-		if ( '!' === $served[0] ) {
-			return $this->doc( 'tool_error', substr( $served, 1 ) );
-		}
-		$rel = ltrim( substr( $served, strlen( '/var/www' ) ), '/' );
-		$app = $site_data->site_fs_path . '/app/';
-		// For messages and JSON paths named from the site's app/.
-		$this->app_path = $app;
-
-		$this->scan_path = $served;
-		$detail          = $this->server_config_check( $site_data );
-		if ( null !== $detail ) {
-			return $this->doc( 'tool_error', $detail );
-		}
-		if ( 'wp' !== $site_data->site_type ) {
-			// The scanner checks all of htdocs for php sites, whatever the root nginx serves.
-			$this->looked_in = $app . 'htdocs';
-			$htdocs          = self::resolve_in( $code, 'htdocs' );
-			self::resolve_in( $code, $rel, $why, $hops );
-			self::resolve_in( $code, 'htdocs', $why, $more );
-			$this->cross_layout = [ 'wp' => false, 'scan' => $code, 'top' => self::resolve_in( $code, $rel ), 'abspath' => null, 'index' => null, 'links' => array_merge( $hops, $more ) ];
-			$user_ini           = null === $htdocs ? [] : $this->php_site_user_ini( $code, $htdocs );
-			$detail             = is_string( $user_ini ) ? self::clean( str_replace( "$code/", $app, $user_ini ) ) : $this->prepend_check( $site_data, $code, $user_ini, null );
-			if ( null !== $detail ) {
-				return $this->doc( 'tool_error', $detail );
-			}
-			$this->wp_cli_files = self::wp_cli_chain( $code, [ $rel, $this->cross_layout['top'] ] );
-			$detail             = $this->wp_cli_config_check( $code, $this->cross_layout['top'], $app, $rel );
-			return null === $detail ? null : $this->doc( 'tool_error', $detail );
-		}
-
-		$this->wp_layout = true;
-		$layout          = $this->wp_layout_of( $code, $rel, $app );
-		if ( is_string( $layout ) ) {
-			return $this->doc( 'tool_error', $layout );
-		}
-		$root            = $layout['root'];
-		$this->scan_path = '/var/www/' . $root;
-		$this->looked_in = $app . $root;
-		EE::debug( "php-compat: WordPress root $root (nginx root $served)" );
-
-		$allowed = [];
-		$index   = self::resolve_in( $code, "$rel/index.php" );
-		if ( null !== $index ) {
-			$allowed[] = $index;
-		}
-		$this->wp_version          = null;
-		$this->loaded_config       = null;
-		$this->ee_config_unused_by = null;
-		$this->unused_configs      = [];
-		$this->current_php         = isset( $site_data->php_version ) && preg_match( '/^\d+\.\d+$/D', (string) $site_data->php_version ) ? (string) $site_data->php_version : null;
-		if ( null !== $layout['abspath'] ) {
-			// Core isn't scanned: its version decides whether it supports the target PHP.
-			$file    = $this->site_file( $code, substr( $layout['abspath'], strlen( $code ) + 1 ) . '/wp-includes/version.php', self::PHP_SOURCE_MAX );
-			$version = 'ok' === $file['state'] ? Site_PHP_Compat_Layout::wp_version( $file['source'] ) : 'it ' . ( 'bad' === $file['state'] ? $file['detail'] : 'is missing' );
-			if ( is_string( $version ) ) {
-				return $this->doc( 'tool_error', "can't read WordPress's version from $app$root/wp-includes/version.php: " . self::clean( $version ) );
-			}
-			$this->wp_version = $version;
-			$config           = $this->check_wp_config( $code, $root, $layout['abspath'], $app );
-			if ( is_string( $config ) ) {
-				return $this->doc( 'tool_error', $config );
-			}
-			$allowed = array_merge( $allowed, $config );
-		}
-		self::resolve_in( $code, $rel, $why, $hops );
-		self::resolve_in( $code, $root, $why, $more );
-		$layout_links       = array_merge( $hops, $more );
-		$this->cross_layout = [
-			'wp'      => true,
-			'scan'    => self::resolve_in( $code, $root ),
-			'top'     => self::resolve_in( $code, $rel ),
-			'abspath' => $layout['abspath'],
-			// (d): the served index.php of layout a2, which passed WordPress's own loader recogniser above.
-			'index'   => $root !== $rel ? $index : null,
-			// (c): the config WordPress loads instead of EE's app/wp-config.php.
-			'config'  => $this->ee_config_unused_by,
-			'links'   => $layout_links,
-		];
-		$walk = $this->app_walk( $code, $rel, $root, $layout['abspath'], $allowed );
-		if ( is_string( $walk ) ) {
-			return $this->doc( 'tool_error', str_replace( "$code/", $app, $walk ) );
-		}
-		$this->wp_cli_files = self::wp_cli_chain( $code, [ $rel, $root, null === $layout['abspath'] ? null : substr( $layout['abspath'], strlen( $code ) + 1 ), $this->cross_layout['top'] ] );
-		$detail             = $this->wp_cli_config_check( $code, $layout['abspath'], $app, $root );
-		if ( null !== $detail ) {
-			return $this->doc( 'tool_error', $detail );
-		}
-		$detail = $this->prepend_check( $site_data, $code, $walk, $layout );
-
-		return null === $detail ? null : $this->doc( 'tool_error', $detail );
-	}
-
-	/**
-	 * Where WordPress is, in one of the accepted shapes: at the served root or below it, loaded by WordPress's own index.php;
-	 * or, with no served index.php, at its current/ or wp-cli.yml's path: (as backup finds it). The WordPress root's own
-	 * index.php must be WordPress's too.
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $rel  Served root relative to app/.
-	 * @param string $app  The site's app/ with a trailing slash, for messages.
-	 *
-	 * @return array|string [ root (relative to app/, as served), abspath (real WordPress root, or null when there is none) ],
-	 *                      or a tool_error detail.
-	 */
-	protected function wp_layout_of( $code, $rel, $app ) {
-		$index = $this->site_file( $code, "$rel/index.php", self::PHP_SOURCE_MAX );
-		if ( 'bad' === $index['state'] ) {
-			return "can't read $app$rel/index.php: it {$index['detail']}";
-		}
-		$root = null;
-		if ( 'ok' === $index['state'] ) {
-			// __DIR__ is the real directory: a linked index.php elsewhere would load another WordPress.
-			if ( dirname( $index['real'] ) !== self::resolve_in( $code, $rel ) ) {
-				return "$app$rel/index.php is a link to " . self::clean( str_replace( "$code/", $app, $index['real'] ) ) . ', so it loads WordPress from another directory than nginx serves';
-			}
-			$loader = Site_PHP_Compat_Layout::index_loader( $index['source'] );
-			if ( is_string( $loader ) ) {
-				return "$app$rel/index.php isn't WordPress's own index.php (" . self::clean( $loader ) . '); this check only gives a verdict when the served index.php just loads WordPress';
-			}
-			$root = '' === $loader['sub'] ? $rel : "$rel/{$loader['sub']}";
-			if ( null === $this->wp_abspath( $code, $root ) ) {
-				return "$app$rel/index.php loads WordPress from $app$root, which holds no WordPress";
-			}
-		} elseif ( null !== $this->wp_abspath( $code, $rel ) ) {
-			return "$app$rel holds WordPress but no index.php";
-		} else {
-			$candidates = array_slice( \EE\Site\Utils\get_wp_root_candidates( $rel ), 1 );
-			foreach ( array_unique( [ $rel, 'htdocs' ] ) as $dir ) {
-				$path = $this->wp_cli_path( $code, $dir );
-				if ( null !== $path && 0 === strpos( $path, "$rel/" ) ) {
-					$candidates[] = $path;
-				}
-			}
-			foreach ( array_unique( $candidates ) as $candidate ) {
-				if ( null !== $this->wp_abspath( $code, $candidate ) ) {
-					$root = $candidate;
-					break;
-				}
-			}
-			if ( null === $root ) {
-				// No WordPress: fine when there is no PHP at all (the scanner then finds nothing to check).
-				return [ 'root' => $rel, 'abspath' => null ];
-			}
-		}
-		$abspath = $this->wp_abspath( $code, $root );
-		// The resolved WordPress root must be inside the resolved served root.
-		$top = self::resolve_in( $code, $rel );
-		if ( null === $top || 0 !== strpos( $abspath . '/', $top . '/' ) ) {
-			return "WordPress in $app$root resolves to " . self::clean( str_replace( "$code/", $app, $abspath ) ) . ", outside the directory nginx serves ($app$rel)";
-		}
-		if ( $root !== $rel ) {
-			// Rule (b) for the WordPress root's own index.php too (a2, a3); in a1 it is the served one, checked above.
-			$own = $this->site_file( $code, "$root/index.php", self::PHP_SOURCE_MAX );
-			if ( 'ok' === $own['state'] && dirname( $own['real'] ) !== $abspath ) {
-				return "$app$root/index.php is a link to " . self::clean( str_replace( "$code/", $app, $own['real'] ) ) . ', so it loads WordPress from another directory';
-			}
-			$own = 'ok' === $own['state'] ? Site_PHP_Compat_Layout::index_loader( $own['source'] ) : 'it ' . ( 'bad' === $own['state'] ? $own['detail'] : 'is missing' );
-			if ( is_string( $own ) || '' !== $own['sub'] ) {
-				return "$app$root/index.php isn't WordPress's own index.php (" . self::clean( is_string( $own ) ? $own : 'it loads WordPress from elsewhere' ) . ')';
-			}
-		}
-
-		return [ 'root' => $root, 'abspath' => $abspath ];
-	}
-
-	/**
-	 * @param string $code Real path of the site's app/.
-	 * @param string $root Directory relative to app/.
-	 *
-	 * @return string|null Its real path when it holds WordPress (a regular wp-settings.php).
-	 */
-	protected function wp_abspath( $code, $root ) {
-		$settings = self::resolve_in( $code, "$root/wp-settings.php" );
-
-		return null !== $settings && is_file( $settings ) && ! is_link( $settings ) ? dirname( $settings ) : null;
-	}
-
-	/**
-	 * Reads the wp-config.php WordPress loads, and the files it loads, against the config grammar.
-	 *
-	 * @param string $code    Real path of the site's app/.
-	 * @param string $root    WordPress root relative to app/.
-	 * @param string $abspath Real WordPress root.
-	 * @param string $app     The site's app/ with a trailing slash, for messages.
-	 *
-	 * @return string[]|string Real paths of the config files read, or a tool_error detail.
-	 */
-	protected function check_wp_config( $code, $root, $abspath, $app ) {
-		$config = $this->wp_config_files( $code, $root, $abspath );
-		if ( ! $config ) {
-			return [];
-		}
-		$file = $this->site_file( $code, $config[0], self::PHP_SOURCE_MAX );
-		if ( 'ok' !== $file['state'] ) {
-			return "can't read $app{$config[0]}: " . ( 'bad' === $file['state'] ? $file['detail'] : 'it is gone' );
-		}
-		$read                = [ $file['real'] ];
-		$this->loaded_config = $file['real'];
-		$resolve             = function ( $path ) use ( $code, $abspath, &$read ) {
-			if ( 0 !== strpos( $path, "$code/" ) ) {
-				return [ 'state' => 'bad', 'detail' => 'is outside the site\'s files' ];
-			}
-			$found = $this->site_file( $code, substr( $path, strlen( $code ) + 1 ), self::PHP_SOURCE_MAX );
-			if ( 'ok' === $found['state'] ) {
-				$read[]           = $found['real'];
-				$found['scanned'] = self::scanned_by_wp_scan( $found['real'], $abspath );
-			}
-			return $found;
-		};
-		$error   = Site_PHP_Compat_Layout::check_config(
-			$file['source'],
-			[
-				'root'    => $abspath,
-				'dir'     => dirname( $file['real'] ),
-				'file'    => $file['real'],
-				'boot'    => true,
-				'resolve' => $resolve,
-				// Container (/var/www/…) and host paths, links resolved, so a default written either way compares equal.
-				'canon'   => function ( $path ) use ( $code ) {
-					if ( 0 === strpos( $path . '/', '/var/www/' ) ) {
-						$path = $code . substr( $path, strlen( '/var/www' ) );
-					}
-					if ( 0 !== strpos( $path . '/', $code . '/' ) ) {
-						return $path;
-					}
-					// The longest prefix that exists, resolved, then the rest (mu-plugins may not exist yet).
-					$rest = '';
-					for ( $prefix = $path; strlen( $prefix ) > strlen( $code ); $prefix = dirname( $prefix ) ) {
-						$real = self::resolve_in( $code, ltrim( substr( $prefix, strlen( $code ) ), '/' ) );
-						if ( null !== $real ) {
-							return $real . $rest;
-						}
-						$rest = '/' . basename( $prefix ) . $rest;
-					}
-					return $path;
-				},
-			]
-		);
-		if ( null !== $error ) {
-			// Messages name the site's app/ path, not the volume's.
-			return self::clean( str_replace( "$code/", $app, $error ) );
-		}
-
-		// WordPress takes ABSPATH's wp-config.php first: one in the parent (EE's app/wp-config.php beside an imported tree)
-		// is never loaded, so it is no code outside WordPress either.
-		$validated = $read;
-		if ( dirname( $file['real'] ) === $abspath ) {
-			$parent = $this->site_file( $code, ltrim( substr( dirname( $abspath ), strlen( $code ) ), '/' ) . '/wp-config.php', self::PHP_SOURCE_MAX );
-			if ( 'ok' === $parent['state'] && ! in_array( $parent['real'], $validated, true ) ) {
-				$read[]                 = $parent['real'];
-				$this->unused_configs[] = $parent['real'];
-			}
-		}
-		// (c) EE's app/wp-config.php is unused when WordPress's own lookup (its root, else the real parent) loads another file.
-		// Not when app/ is the served-path parent but not the real one (htdocs -> releases/2) and the root has no config of its
-		// own: `wp --path` there falls back to app/wp-config.php. A root config that is a link counts if it reaches a regular file.
-		$real_root = substr( $abspath, strlen( $code ) + 1 );
-		$parent    = dirname( $real_root );
-		$ee_config = "$code/wp-config.php";
-		$stat      = @lstat( $ee_config ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		$own       = self::resolve_in( $code, "$real_root/wp-config.php" );
-		$cli_loads = '.' === dirname( $root ) && '.' !== $parent && ! ( null !== $own && is_file( $own ) );
-		if ( ! $cli_loads && in_array( $config[0], [ "$real_root/wp-config.php", ( '.' === $parent ? '' : "$parent/" ) . 'wp-config.php' ], true ) && $file['real'] !== $ee_config && false !== $stat && 0100000 === ( $stat['mode'] & 0170000 ) ) {
-			$read[]                    = $ee_config;
-			$this->ee_config_unused_by = $file['real'];
-			if ( ! in_array( $ee_config, $validated, true ) ) {
-				$this->unused_configs[] = $ee_config;
-			}
-		}
-
-		return $read;
-	}
-
-	/**
-	 * The .user.ini files PHP may read for a php site's scripts: walks all of app/ (no links followed) and keeps those in
-	 * htdocs outside its old releases (old_release_dirs(), never served), and in any directory a link from there leads to,
-	 * and from there on (PHP reads .user.ini along the script's path, through links; R15, R17). Release pointers beside
-	 * `current` and /dev sinks lead nowhere; a link there this check can't follow is refused.
-	 *
-	 * @param string $code   Real path of the site's app/.
-	 * @param string $htdocs Real htdocs.
-	 *
-	 * @return array|string The files ([ path, type ] each), or a tool_error detail (host paths).
-	 */
-	protected function php_site_user_ini( $code, $htdocs ) {
-		$found = [];
-		$links = [];
-		$error = $this->walk_tree(
-			$code,
-			function ( $path, $name, $type ) use ( &$found, &$links ) {
-				if ( '.user.ini' === $name ) {
-					$found[] = [ $path, $type ];
-				}
-				if ( 'link' === $type ) {
-					$links[] = $path;
-				}
-				return 'dir' === $type;
-			}
-		);
-		if ( null !== $error ) {
-			return "can't look through $code/ for .user.ini files: $error";
-		}
-		$old      = $this->old_release_dirs( $code );
-		$live     = $this->live_release( $code );
-		$releases = $old && null !== $live ? dirname( $live ) : null;
-		// Reached directories => the old releases left out below them.
-		$regions            = [];
-		$regions[ $htdocs ] = $old;
-		$in      = function ( $path ) use ( &$regions, $code ) {
-			foreach ( $regions as $root => $skip ) {
-				if ( ( $path === $root || 0 === strpos( $path, "$root/" ) ) && ( ! $skip || null === self::under_any( "$path/x", $code, $skip ) ) ) {
-					return true;
-				}
-			}
-			return false;
-		};
-		do {
-			$grew = false;
-			foreach ( $links as $i => $path ) {
-				if ( ! $in( $path ) ) {
-					continue;
-				}
-				unset( $links[ $i ] );
-				if ( in_array( (string) @readlink( $path ), self::DEV_SINKS, true ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is no sink.
-					continue;
-				}
-				$real = self::resolve_in( $code, substr( $path, strlen( $code ) + 1 ), $why );
-				if ( null === $real ) {
-					if ( 'missing' !== $why ) {
-						return "$path is a link this check can't follow the way the container does, so it can't look for .user.ini files behind it";
-					}
-					continue;
-				}
-				if ( null !== $releases && self::release_pointer( $path, $real, $releases ) ) {
-					continue;
-				}
-				if ( is_dir( $real ) && ! isset( $regions[ $real ] ) ) {
-					$regions[ $real ] = [];
-					$grew             = true;
-				}
-			}
-		} while ( $grew );
-
-		return array_values(
-			array_filter(
-				$found,
-				function ( $ini ) use ( $in ) {
-					return $in( $ini[0] );
-				}
-			)
-		);
-	}
-
-	/**
-	 * Walks all of app/ (no links followed, time-bounded) for what the scan of the WordPress root would miss: any code file
-	 * or link outside it (besides the served index.php, the config files read, its own `current` link, dot-directories and
-	 * old releases nginx doesn't serve), and inside it a link to one of its own ancestors or a nested WordPress install.
-	 *
-	 * @param string      $code    Real path of the site's app/.
-	 * @param string      $rel     Served root relative to app/.
-	 * @param string      $root    WordPress root relative to app/ (as served).
-	 * @param string|null $abspath Real WordPress root, or null when there is none.
-	 * @param string[]    $allowed Real paths of PHP files already checked.
-	 *
-	 * @return array|string The .user.ini files found ([ path, type ] each), or a tool_error detail (host paths).
-	 */
-	protected function app_walk( $code, $rel, $root, $abspath, array $allowed ) {
-		$top      = (string) self::resolve_in( $code, $rel );
-		// The live release: only through a `current` link beside releases/ (live_release(), P1).
-		$live     = $this->live_release( $code );
-		$releases = null === $live ? null : dirname( $live );
-		$user_ini = [];
-		$found    = null;
-		$outside  = [];
-		$linked   = [];
-		$deferred = [];
-		$error    = $this->walk_tree(
-			$code,
-			function ( $path, $name, $type ) use ( $code, $top, $root, $abspath, $allowed, $releases, $live, &$user_ini, &$found, &$outside, &$linked, &$deferred ) {
-				$inside = null !== $abspath && 0 === strpos( $path . '/', $abspath . '/' );
-				if ( '.user.ini' === $name ) {
-					$user_ini[] = [ $path, $type ];
-				}
-				if ( 'link' === $type ) {
-					// A log or output file sent to /dev/null, stdout or stderr: exact targets only, never a code name.
-					if ( ! self::php_name( $name ) && in_array( (string) @readlink( $path ), self::DEV_SINKS, true ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is no sink.
-						return false;
-					}
-					// Core holds no links, and the cross-check doesn't walk core: any link in it is refused.
-					if ( null !== $abspath && ( 0 === strpos( $path, "$abspath/wp-admin/" ) || 0 === strpos( $path, "$abspath/wp-includes/" ) ) ) {
-						$found = "$path is a link inside WordPress core, which this check doesn't scan";
-						return 'stop';
-					}
-					// The served root or the WordPress root may be a link (current -> releases/<n>).
-					if ( 0 === strpos( "$code/$root/", $path . '/' ) ) {
-						return false;
-					}
-					$real = self::resolve_in( $code, substr( $path, strlen( $code ) + 1 ), $why );
-					// A release pointer beside current (previous -> releases/1) while nginx serves the live release: shape (a).
-					if ( null !== $releases && null !== $real && self::release_pointer( $path, $real, $releases ) && 0 === strpos( $top . '/', $live . '/' ) ) {
-						return false;
-					}
-					// A link to a file already read and validated (releases/wp-config.php -> ../wp-config.php): no other code. A config
-					// accepted only because nothing loads it was never validated, and a link would load it.
-					if ( null !== $real && in_array( $real, $allowed, true ) && ! in_array( $real, $this->unused_configs, true ) ) {
-						return false;
-					}
-					if ( $inside ) {
-						// The scanner follows links the way the kernel does; one this check can't follow the same way is refused.
-						// A plain dangling link (nothing there for the kernel either) is harmless.
-						if ( null === $real && 'missing' !== $why ) {
-							$found = "$path is a link this check can't follow the way the container does";
-							return 'stop';
-						}
-						// Core is judged by its version, not scanned: code reached through a link into it would go unchecked.
-						if ( null !== $real && ( 0 === strpos( $real . '/', "$abspath/wp-admin/" ) || 0 === strpos( $real . '/', "$abspath/wp-includes/" ) ) ) {
-							$found = "$path links into WordPress core ($real), which this check doesn't scan";
-							return 'stop';
-						}
-						if ( null !== $real && 0 === strpos( dirname( $path ) . '/', $real . '/' ) ) {
-							$found = "$path links to its own ancestor " . $real;
-							return 'stop';
-						}
-						if ( null !== $real && self::reaches_install( $code, $real, $abspath ) ) {
-							$found = "$path links into another WordPress install ($real)";
-							return 'stop';
-						}
-						// The scanner follows it: what lies there counts as inside (e.g. shared uploads of a Deployer release).
-						if ( null !== $real && is_dir( $real ) && 0 !== strpos( $real . '/', $abspath . '/' ) ) {
-							$linked[] = $real;
-						}
-						return false;
-					}
-					// Decided after the walk: it may lie in a directory WordPress reaches through a link (shared wp-content).
-					$deferred[] = [ $path, $real, $why ];
-					return false;
-				}
-				if ( 'dir' === $type ) {
-					if ( $inside ) {
-						if ( $path !== $abspath && ( file_exists( "$path/wp-settings.php" ) || is_dir( "$path/wp-includes" ) ) ) {
-							$found = "$path holds another WordPress install";
-							return 'stop';
-						}
-						return true;
-					}
-					// The www-data home in /var/www (wp-cli packages, composer cache) is not site code; other dot-directories are
-					// walked like any other (nginx serves e.g. .well-known).
-					if ( dirname( $path ) === $code && in_array( $name, self::HOME_DOTDIRS, true ) ) {
-						return false;
-					}
-					// Old releases beside the live one are out of scope only when nginx doesn't serve them (root at current/ or deeper).
-					if ( null !== $releases && dirname( $path ) === $releases && $path !== $live ) {
-						if ( 0 === strpos( $path . '/', $top . '/' ) ) {
-							$found = "!nginx serves $top, which also exposes old releases (" . substr( $path, strlen( $top ) + 1 ) . "); recreate (or clone) the site with `--public-dir=current`, or remove old releases";
-							return 'stop';
-						}
-						return false;
-					}
-					return true;
-				}
-				if ( ! $inside && self::php_name( $name ) && ! in_array( $path, $allowed, true ) ) {
-					// Decided after the walk: a link from inside WordPress to its directory may still turn up.
-					$outside[] = $path;
-					return count( $outside ) >= 1000 ? 'stop' : false;
-				}
-				return false;
-			}
-		);
-		if ( null !== $error ) {
-			return "can't look through the site's files: $error";
-		}
-		// A link in a tree WordPress links to is judged as inside it (the scanner follows it there); any other is refused.
-		foreach ( null === $found ? $deferred : [] as list( $path, $real, $why ) ) {
-			$within = false;
-			foreach ( $linked as $target ) {
-				$within = $within || 0 === strpos( $path, $target . '/' );
-			}
-			if ( ! $within ) {
-				$found = "$path is a link outside the WordPress directory";
-			} elseif ( null === $real && 'missing' !== $why ) {
-				$found = "$path is a link this check can't follow the way the container does";
-			} elseif ( null !== $real && ( 0 === strpos( $real . '/', "$abspath/wp-admin/" ) || 0 === strpos( $real . '/', "$abspath/wp-includes/" ) ) ) {
-				$found = "$path links into WordPress core ($real), which this check doesn't scan";
-			} elseif ( null !== $real && 0 === strpos( dirname( $path ) . '/', $real . '/' ) ) {
-				$found = "$path links to its own ancestor " . $real;
-			} elseif ( null !== $real && self::reaches_install( $code, $real, $abspath ) ) {
-				$found = "$path links into another WordPress install ($real)";
-			} elseif ( null !== $real && is_dir( $real ) && 0 !== strpos( $real . '/', $abspath . '/' ) ) {
-				// A further directory outside WordPress: its own contents weren't checked as reachable code here.
-				$found = "$path is a link outside the WordPress directory";
-			}
-			if ( null !== $found ) {
-				break;
-			}
-		}
-		if ( null === $found ) {
-			foreach ( $outside as $path ) {
-				$covered = false;
-				foreach ( $linked as $target ) {
-					$covered = $covered || 0 === strpos( $path, $target . '/' );
-				}
-				if ( ! $covered ) {
-					$found = "$path is PHP outside the WordPress directory" . ( null === $abspath ? ' (there is no WordPress this check recognises)' : '' );
-					break;
-				}
-			}
-		}
-
-		if ( null === $found ) {
-			return $user_ini;
-		}
-
-		return '!' === $found[0] ? self::clean( substr( $found, 1 ) ) : self::clean( $found ) . '; this check can\'t scan that layout';
-	}
-
-	/**
-	 * Compares every code file in app/ with the scanner's manifest (/out/manifest.json, INTERFACE.md "File manifest"):
-	 * each must be in `checked` or `not_checked` (by inode, or under a not_checked directory), or one of the exact exempt
-	 * shapes of "Cross-check". Code is what the manifest says it is; the manifest's own exemptions count only where EE's
-	 * shape check agrees.
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $out  The scan's /out directory on the host.
-	 *
-	 * @return array manifest (bool), unlisted (up to 10 container paths), unlisted_more (int), walk (ok|failed, null when
-	 *               no walk ran), walk_error (string|null), error (string|null: why there is no positive verdict besides unlisted).
-	 */
-	protected function cross_check( $code, $out ) {
-		$this->manifest_checked = [];
-		$result                 = [
-			'manifest'      => false,
-			'unlisted'      => [],
-			'unlisted_more' => 0,
-			'walk'          => null,
-			'walk_error'    => null,
-			'changed'       => 0,
-			'error'         => null,
-		];
-		$m      = $this->read_manifest( $out );
-		if ( ! is_array( $m ) ) {
-			$result['error'] = $m;
-			return $result;
-		}
-		$this->manifest_checked = $m['checked'];
-		$rules                  = $this->manifest_rules( $code, $m );
-		if ( is_string( $rules ) ) {
-			$result['error'] = $rules;
-			return $result;
-		}
-		$result['manifest'] = true;
-		$unlisted           = [];
-		$count              = 0;
-		$changed            = 0;
-		$seen               = [];
-		$start              = $this->scan_start;
-		$searchable         = [ $code => self::uid33_may( @lstat( $code ), 0100 ) ]; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		$unread             = function ( $path ) use ( $code, &$unlisted, &$count ) {
-			if ( ++$count <= self::NOT_CHECKED_STDOUT ) {
-				$unlisted[] = self::cut( self::clean( '/var/www' . substr( $path, strlen( $code ) ) ) );
-			}
-		};
-		$reported           = function ( $path ) use ( $code, $rules ) {
-			return isset( $rules['nc_paths'][ '/var/www' . substr( $path, strlen( $code ) ) ] ) || null !== self::under_any( $path, $code, $rules['nc_dirs'] );
-		};
-		$walk               = $this->walk_tree(
-			$code,
-			function ( $path, $name, $type, $stat = false ) use ( $code, $rules, $start, $unread, $reported, &$searchable, &$seen, &$changed ) {
-				if ( 'dir' === $type ) {
-					// Not read by the scanner and covered as a whole (a not_checked entry, an old release, core): nothing to sniff.
-					if ( isset( $rules['nc_dirs'][ $path ] ) || isset( $rules['skip_walk'][ $path ] ) ) {
-						return false;
-					}
-					$searchable[ $path ] = $searchable[ dirname( $path ) ] && self::uid33_may( $stat, 0100 );
-					return true;
-				}
-				$link = 'link' === $type;
-				if ( $link ) {
-					// The served root's own links (current -> releases/2) are the layout itself.
-					if ( isset( $rules['layout_links'][ $path ] ) ) {
-						return false;
-					}
-					$named  = 1 === preg_match( $rules['code_name'], $name ) || 1 === preg_match( $rules['phar'], $name );
-					if ( ! $named && in_array( (string) @readlink( $path ), self::DEV_SINKS, true ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is no sink.
-						return false;
-					}
-					$target = self::resolve_in( $code, substr( $path, strlen( $code ) + 1 ), $why );
-					// A release pointer beside current (previous -> releases/1, Deployer's release -> releases/3): exact shape (a).
-					if ( null !== $rules['releases_dir'] && null !== $target && self::release_pointer( $path, $target, $rules['releases_dir'] ) ) {
-						return false;
-					}
-					// Outside the scanner's roots nothing follows a directory link or an unresolvable one for it (the home dirs).
-					if ( null === self::under_any( $path, $code, $rules['roots'] ) && ( null === $target || is_dir( $target ) ) ) {
-						if ( ! $reported( $path ) ) {
-							$unread( $path );
-						}
-						return false;
-					}
-					if ( null === $target ) {
-						// The kernel may follow what resolve_in() can't (/var/www/../www, /proc/self/root): read only if reported.
-						// A plain dangling link is nothing for the kernel either, unless it has a code name the scanner reports.
-						if ( ( 'escape' === $why || $named ) && ! $reported( $path ) ) {
-							$unread( $path );
-						}
-						return false;
-					}
-					// A directory link (any name) into or around an exempt place reaches code nobody read: never exempt through a link.
-					if ( is_dir( $target ) ) {
-						if ( self::touches( $target, $rules['exempt_places'] ) && ! $reported( $path ) ) {
-							$unread( $path );
-						}
-						return false;
-					}
-					$stat = @lstat( $target ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-					if ( false === $stat || 0100000 !== ( $stat['mode'] & 0170000 ) ) {
-						return false;
-					}
-					// A file link runs its target as code when either name is a code name (as the scanner reads it).
-					$phar = 1 === preg_match( $rules['phar'], $name ) || 1 === preg_match( $rules['phar'], basename( $target ) );
-					if ( ! $named && ! $phar && ! preg_match( $rules['code_name'], basename( $target ) ) ) {
-						// Any other file in an exempt place, reached through a link, counts unless the scanner read or reported it.
-						$tino = $stat['dev'] . ':' . $stat['ino'];
-						if ( self::touches( $target, $rules['exempt_places'] ) && ! isset( $rules['checked'][ $tino ] ) && ! isset( $rules['nc_files'][ $tino ] ) && ! $reported( $path ) ) {
-							$unread( $path );
-						}
-						return false;
-					}
-					$path = $target;
-				} elseif ( 'file' !== $type ) {
-					return false;
-				} else {
-					$phar = 1 === preg_match( $rules['phar'], $name );
-					if ( ! $phar && ! preg_match( $rules['code_name'], $name ) ) {
-						// Outside the scanner's roots and the served root only code names count (accepted residual R-SNIFF-OUT).
-						if ( null === self::under_any( $path, $code, $rules['sniff_roots'] ) || call_user_func( $rules['exempt'], $path ) || $reported( $path ) ) {
-							return false;
-						}
-						if ( ! $this->manifest_sniffs( $path, $name, $stat, $searchable[ dirname( $path ) ], $rules ) ) {
-							return false;
-						}
-					}
-				}
-				// A file already reported (reached again through a link or a hard link) counts once. Only reported files are
-				// marked: an exempt file's inode reached through a link must still be judged as the link's code.
-				$ino = $stat['dev'] . ':' . $stat['ino'];
-				if ( isset( $seen[ $ino ] ) ) {
-					return false;
-				}
-				// Changed since the scan started: not what the scanner read. A data-only file (a cache, Wordfence's wflogs) is fine
-				// anywhere the scanner walks: it can't run code past its exit.
-				if ( $stat['ctime'] >= $start ) {
-					if ( ! $phar && null !== self::under_any( $path, $code, $rules['roots'] ) && self::data_only( $path ) ) {
-						return false;
-					}
-					++$changed;
-					$seen[ $ino ] = true;
-					$unread( $path );
-					return false;
-				}
-				if ( ( ! $phar && isset( $rules['checked'][ $ino ] ) ) || isset( $rules['nc_files'][ $ino ] ) || $reported( $path ) ) {
-					return false;
-				}
-				// The exempt shapes are the files themselves: code reaching one through a link is ordinary code.
-				if ( ! $link && call_user_func( $rules['exempt'], $path ) ) {
-					return false;
-				}
-				$seen[ $ino ] = true;
-				$unread( $path );
-				return false;
-			}
-		);
-		$result['changed'] = $changed;
-		$result['walk'] = null === $walk ? 'ok' : 'failed';
-		if ( null !== $walk ) {
-			$result['walk_error'] = self::cut( str_replace( "$code/", '/var/www/', $walk ) );
-			$result['error']      = "can't list the site's files to compare with what the scanner read: $walk";
-		}
-		$result['unlisted']      = $unlisted;
-		$result['unlisted_more'] = max( 0, $count - self::NOT_CHECKED_STDOUT );
-		// Relative to app/, for the positive line (exempt shape (a) leaves them unread).
-		$result['old_releases'] = array_map(
-			function ( $dir ) use ( $code ) {
-				return substr( $dir, strlen( $code ) + 1 );
-			},
-			array_keys( $rules['old'] )
-		);
-
-		return $result;
-	}
-
-	/**
-	 * Reads and validates /out/manifest.json; paths written `b64:` are decoded.
-	 *
-	 * @param string $out The scan's /out directory on the host.
-	 *
-	 * @return array|string|null The manifest; null when there is none; why it can't be used.
-	 */
-	protected function read_manifest( $out ) {
-		$file = $out . '/manifest.json';
-		clearstatcache( true, $file );
-		if ( false === @lstat( $file ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- none is an older scanner.
-			return null;
-		}
-		$bad = "the scanner's list of the files it read can't be used";
-		try {
-			self::raise_memory_limit();
-			$raw = \EE\Site\Utils\get_container_file_contents( $file, $out, self::REPORT_MAX );
-			if ( ! $this->make_room( self::decode_cost( $raw ) ) ) {
-				return "$bad: it needs more memory to read than is available";
-			}
-			$m = json_decode( $raw, true );
-		} catch ( \Exception $e ) {
-			return "$bad: " . self::clean( $e->getMessage() );
-		}
-		if ( ! is_array( $m ) || ! array_key_exists( 'v', $m ) ) {
-			return "$bad: it isn't valid";
-		}
-		if ( 1 !== $m['v'] ) {
-			return "$bad: its version isn't one this check knows";
-		}
-		$strings = function ( $list ) {
-			if ( ! is_array( $list ) || array_values( $list ) !== $list ) {
-				return false;
-			}
-			foreach ( $list as $item ) {
-				if ( ! is_string( $item ) || '' === $item ) {
-					return false;
-				}
-			}
-			return true;
-		};
-		$regex   = function ( $value ) {
-			return is_string( $value ) && false !== @preg_match( $value, '' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- an invalid pattern is false.
-		};
-		$sniff   = isset( $m['sniff'] ) ? $m['sniff'] : null;
-		$core    = isset( $m['core'] ) ? $m['core'] : null;
-		$valid   = isset( $m['code_extensions'], $m['phar_regex'], $m['roots'], $m['excluded'], $m['old_releases'], $m['checked'], $m['not_checked'] )
-			&& $strings( $m['code_extensions'] ) && $m['code_extensions'] && isset( $m['extensions_case_insensitive'] ) && is_bool( $m['extensions_case_insensitive'] ) && $regex( $m['phar_regex'] )
-			// No sniff (null) would switch content sniffing off: the scanner always writes one.
-			&& is_array( $sniff ) && isset( $sniff['bytes'], $sniff['regex'], $sniff['exclude_extensions'], $sniff['scope'] ) && is_int( $sniff['bytes'] ) && $sniff['bytes'] > 0
-			&& $regex( $sniff['regex'] ) && is_array( $sniff['exclude_extensions'] ) && ( ! $sniff['exclude_extensions'] || $strings( $sniff['exclude_extensions'] ) )
-			&& is_array( $core ) && array_key_exists( 'root', $core ) && ( null === $core['root'] || ( is_string( $core['root'] ) && '' !== $core['root'] ) ) && isset( $core['dirs'], $core['files'] ) && $strings( $core['dirs'] ) && $strings( $core['files'] );
-		foreach ( [ 'roots', 'excluded', 'old_releases', 'checked', 'not_checked' ] as $key ) {
-			$valid = $valid && ( [] === $m[ $key ] || $strings( $m[ $key ] ) );
-		}
-		if ( ! $valid ) {
-			return "$bad: it isn't valid";
-		}
-		// Only scopes this check reproduces exactly; any other fails closed.
-		if ( 'except_skipped_dirs' === $sniff['scope'] ) {
-			if ( ! isset( $sniff['skipped_dirs'] ) || ! ( [] === $sniff['skipped_dirs'] || $strings( $sniff['skipped_dirs'] ) ) ) {
-				return "$bad: it isn't valid";
-			}
-		} elseif ( 'all' === $sniff['scope'] ) {
-			$m['sniff']['skipped_dirs'] = [];
-		} else {
-			return "$bad: its content sniff scope isn't one this check knows";
-		}
-		$m['sniff']['exclude_extensions'] = array_map( 'strtolower', $sniff['exclude_extensions'] );
-		// Every path is a container path under /var/www; one that isn't valid UTF-8 comes as `b64:` + base64 of its bytes.
-		$decode = function ( $path ) {
-			if ( 0 === strpos( $path, 'b64:' ) ) {
-				$path = base64_decode( substr( $path, 4 ), true );
-			}
-			return is_string( $path ) && 0 === strpos( $path, '/var/www/' ) && false === strpos( $path, "\0" ) ? $path : null;
-		};
-		$lists  = [ [ 'roots' ], [ 'excluded' ], [ 'old_releases' ], [ 'checked' ], [ 'not_checked' ], [ 'sniff', 'skipped_dirs' ] ];
-		foreach ( $lists as $keys ) {
-			$list = 1 === count( $keys ) ? $m[ $keys[0] ] : $m['sniff']['skipped_dirs'];
-			foreach ( $list as $i => $path ) {
-				$list[ $i ] = $decode( $path );
-				if ( null === $list[ $i ] ) {
-					return "$bad: it names a path outside the site";
-				}
-			}
-			if ( 1 === count( $keys ) ) {
-				$m[ $keys[0] ] = $list;
-			} else {
-				$m['sniff']['skipped_dirs'] = $list;
-			}
-		}
-		if ( null !== $core['root'] ) {
-			$m['core']['root'] = $decode( $core['root'] );
-			if ( null === $m['core']['root'] ) {
-				return "$bad: it names a path outside the site";
-			}
-		}
-
-		return $m;
-	}
-
-	/**
-	 * The manifest turned into host lookups, after checking its scope against the layout EE resolved. A manifest exemption
-	 * (old_releases, core) counts only where EE's exact shape check agrees; when they disagree, nothing is positive.
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param array  $m    read_manifest().
-	 *
-	 * @return array|string Lookups, or why the manifest and this check disagree.
-	 */
-	protected function manifest_rules( $code, array $m ) {
-		$layout   = null !== $this->cross_layout ? $this->cross_layout : [
-			'wp'      => false,
-			'scan'    => null,
-			'top'     => null,
-			'abspath' => null,
-			'index'   => null,
-		];
-		$disagree = "the scanner's list of the files it read disagrees with this check about the site's %s, so this check can't tell that it read all the site's code";
-		$checked  = [];
-		$nc_files = [];
-		$nc_dirs  = [];
-		$nc_paths = [];
-		// One realpath() and lstat() per entry: bounded, and a signal or --cancel still gets an answer.
-		$seconds  = $this->manifest_seconds();
-		$deadline = microtime( true ) + $seconds;
-		$n        = 0;
-		$tick     = function () use ( &$n, $deadline, $seconds ) {
-			if ( 0 !== ( $n++ % 1000 ) ) {
-				return null;
-			}
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
-			if ( $this->cancel_requested() ) {
-				return "the scanner's list of the files it read can't be used: a cancel was requested";
-			}
-			return microtime( true ) > $deadline ? "the scanner's list of the files it read can't be used: it takes more than $seconds s to read" : null;
-		};
-		foreach ( $m['checked'] as $path ) {
-			$stop = $tick();
-			if ( null !== $stop ) {
-				return $stop;
-			}
-			$stat = self::manifest_stat( $code, $path );
-			if ( false !== $stat && 0100000 === ( $stat['mode'] & 0170000 ) ) {
-				$checked[ $stat['dev'] . ':' . $stat['ino'] ] = true;
-			}
-		}
-		foreach ( $m['not_checked'] as $path ) {
-			$stop = $tick();
-			if ( null !== $stop ) {
-				return $stop;
-			}
-			$host = self::manifest_dir( $code, $path );
-			if ( null !== $host ) {
-				$nc_dirs[ $host ] = true;
-				continue;
-			}
-			// As listed: a link that dangles, leaves /var/www or leads into an exempt place is named by its own path (a directory
-			// link with a trailing slash).
-			$nc_paths[ rtrim( $path, '/' ) ] = true;
-			$stat = '/' === substr( $path, -1 ) ? false : self::manifest_stat( $code, $path );
-			if ( false !== $stat && 0100000 === ( $stat['mode'] & 0170000 ) ) {
-				$nc_files[ $stat['dev'] . ':' . $stat['ino'] ] = true;
-			}
-		}
-		// The sniff isn't applied below the directories the scanner searched by name only (accepted residual R-SNIFF).
-		$skipped = [];
-		foreach ( $m['sniff']['skipped_dirs'] as $path ) {
-			$host = self::manifest_dir( $code, $path );
-			if ( null !== $host && in_array( basename( $host ), self::SCANNER_SKIP_NAMES, true ) ) {
-				$skipped[ $host ] = true;
-			}
-		}
-
-		// roots: the WordPress root EE passed (wp), or all of /var/www (php).
-		$roots = [];
-		foreach ( $m['roots'] as $path ) {
-			$roots[] = self::manifest_dir( $code, $path );
-		}
-		$expected = $layout['wp'] ? $layout['scan'] : $code;
-		// No root on either side covers nothing, so any code file in app/ is still unlisted.
-		if ( ( null === $expected ? [] : [ $expected ] ) !== $roots ) {
-			return sprintf( $disagree, 'scanned directory' );
-		}
-
-		// (b) core: only the live WordPress root EE resolved, and only what both lists call core (index.php is scanned).
-		$abspath = $layout['abspath'];
-		$core    = null === $m['core']['root'] ? null : self::manifest_dir( $code, $m['core']['root'] );
-		if ( ( null === $m['core']['root'] ) !== ( null === $abspath ) || ( null !== $abspath && $core !== $abspath ) ) {
-			return sprintf( $disagree, 'WordPress core' );
-		}
-		$core_dirs  = array_values( array_intersect( $m['core']['dirs'], [ 'wp-admin', 'wp-includes' ] ) );
-		$core_files = array_values( array_intersect( $m['core']['files'], self::CORE_FILES ) );
-
-		$old = $this->old_release_dirs( $code );
-		// The scanner names old releases only for php sites, which it walks whole; a wp scan never leaves the live root.
-		$listed = [];
-		foreach ( $m['old_releases'] as $path ) {
-			$host = self::manifest_dir( $code, $path );
-			if ( $layout['wp'] || null === $host || ! isset( $old[ $host ] ) ) {
-				return sprintf( $disagree, 'old releases' );
-			}
-			$listed[ $host ] = true;
-		}
-		if ( ! $layout['wp'] ) {
-			$old = $listed;
-		}
-
-		// (c) EE's app/wp-config.php when WordPress loads another config, validated before the scan and read by the scanner.
-		$loaded        = isset( $layout['config'] ) ? $layout['config'] : null;
-		$loaded_stat   = null === $loaded ? false : @lstat( $loaded ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		$unused_config = null !== $abspath && $abspath !== $code && false !== $loaded_stat && isset( $checked[ $loaded_stat['dev'] . ':' . $loaded_stat['ino'] ] ) ? "$code/wp-config.php" : null;
-		$index         = $layout['index'];
-		$exempt        = function ( $path ) use ( $code, $old, $abspath, $core_dirs, $core_files, $unused_config, $index ) {
-			if ( $old && null !== self::under_any( $path, $code, $old ) ) {
-				return true;
-			}
-			if ( null !== $abspath && 0 === strpos( $path, $abspath . '/' ) ) {
-				$rel = substr( $path, strlen( $abspath ) + 1 );
-				$top = strstr( $rel, '/', true );
-				if ( false === $top ? in_array( $rel, $core_files, true ) : in_array( $top, $core_dirs, true ) ) {
-					return true;
-				}
-			}
-
-			return $path === $unused_config || $path === $index;
-		};
-		$names         = array_map(
-			function ( $ext ) {
-				return preg_quote( $ext, '/' );
-			},
-			$m['code_extensions']
-		);
-		// Places exempt by shape: a link reaching into one (or holding one) is never exempt. Walked dirs that are covered whole.
-		$places    = [];
-		$skip_walk = $old;
-		foreach ( array_keys( $old ) as $dir ) {
-			$places[ $dir ] = true;
-		}
-		if ( null !== $abspath ) {
-			foreach ( $core_dirs as $dir ) {
-				$places[ "$abspath/$dir" ]    = true;
-				$skip_walk[ "$abspath/$dir" ] = true;
-			}
-			foreach ( $core_files as $file ) {
-				$places[ "$abspath/$file" ] = false;
-			}
-		}
-		foreach ( [ $unused_config, $index ] as $file ) {
-			if ( null !== $file ) {
-				$places[ $file ] = false;
-			}
-		}
-		// Where the content sniff applies: the scanner's roots and the served root (accepted residual R-SNIFF-OUT outside).
-		$sniff_roots = [];
-		foreach ( array_merge( $roots, [ $layout['top'] ] ) as $dir ) {
-			if ( null !== $dir ) {
-				$sniff_roots[ $dir ] = true;
-			}
-		}
-		$layout_links = [];
-		foreach ( isset( $layout['links'] ) ? $layout['links'] : [] as $link ) {
-			$layout_links[ $link ] = true;
-		}
-
-		return [
-			'code'       => $code,
-			'checked'    => $checked,
-			'nc_files'   => $nc_files,
-			'nc_dirs'    => $nc_dirs,
-			'nc_paths'   => $nc_paths,
-			'skipped'    => $skipped,
-			'code_name'  => '/\.(?:' . implode( '|', $names ) . ')\z/' . ( $m['extensions_case_insensitive'] ? 'i' : '' ),
-			'phar'       => $m['phar_regex'],
-			'sniff'      => $m['sniff'],
-			'exempt'     => $exempt,
-			'old'        => $old,
-			'exempt_places' => $places,
-			'skip_walk'  => $skip_walk,
-			'sniff_roots' => $sniff_roots,
-			'roots'      => array_fill_keys( array_filter( $roots ), true ),
-			'releases_dir' => $this->releases_dir( $code ),
-			'wp'         => $layout['wp'],
-			'layout_links' => $layout_links,
-		];
-	}
-
-	/**
-	 * Whether a real path is, holds or lies in one of the places: true values are directories, false values files.
-	 *
-	 * @param string $real   Real host path.
-	 * @param array  $places Real host paths as keys.
-	 *
-	 * @return bool
-	 */
-	protected static function touches( $real, array $places ) {
-		foreach ( $places as $place => $is_dir ) {
-			if ( $real === $place || ( $is_dir && 0 === strpos( $real, $place . '/' ) ) || 0 === strpos( $place, $real . '/' ) ) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * @return string The site's app/ with a trailing slash.
-	 */
-	protected function app_dir() {
-		return $this->app_path;
-	}
-
-	/**
-	 * A release pointer beside current: a link named exactly `previous` or `release`, directly in the directory that holds
-	 * releases/, whose real target is a directory directly in releases/.
-	 *
-	 * @param string $path     Link path (its real location).
-	 * @param string $real     Its resolved target.
-	 * @param string $releases Real releases/ directory.
-	 *
-	 * @return bool
-	 */
-	protected static function release_pointer( $path, $real, $releases ) {
-		return in_array( basename( $path ), [ 'previous', 'release' ], true ) && dirname( $path ) === dirname( $releases ) && dirname( $real ) === $releases && is_dir( $real ) && ! is_link( $real );
-	}
-
-	/**
-	 * @param string $code Real path of the site's app/.
-	 *
-	 * @return string|null The real releases/ directory when exempt shape (a) applies (nginx's root is the live release or
-	 *                     below it), else null.
-	 */
-	protected function releases_dir( $code ) {
-		$top  = null === $this->cross_layout ? null : $this->cross_layout['top'];
-		$live = $this->live_release( $code );
-
-		return null !== $live && null !== $top && 0 === strpos( $top . '/', $live . '/' ) ? dirname( $live ) : null;
-	}
-
-	/**
-	 * The live release of a CI/CD layout (P1): reached by a link named `current` on the served or WordPress root's path,
-	 * located directly beside a real releases/ directory, whose target is a real directory directly in it that holds the
-	 * WordPress root (php: the served root). A releases/ directory that merely holds the root makes no release.
-	 *
-	 * @param string $code Real path of the site's app/.
-	 *
-	 * @return string|null Real live release directory.
-	 */
-	protected function live_release( $code ) {
-		if ( null === $this->cross_layout ) {
-			return null;
-		}
-		$inner = null !== $this->cross_layout['abspath'] ? $this->cross_layout['abspath'] : $this->cross_layout['top'];
-		foreach ( isset( $this->cross_layout['links'] ) ? $this->cross_layout['links'] : [] as $link ) {
-			if ( 'current' !== basename( $link ) ) {
-				continue;
-			}
-			$live     = self::resolve_in( $code, substr( $link, strlen( $code ) + 1 ) );
-			$releases = null === $live ? null : dirname( $live );
-			if ( null !== $live && null !== $inner && is_dir( $live ) && 'releases' === basename( $releases ) && ! is_link( $releases ) && dirname( $link ) === dirname( $releases ) && 0 === strpos( $inner . '/', $live . '/' ) ) {
-				return $live;
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * @return int The time bound of reading the scanner's manifest into lookups.
-	 */
-	protected function manifest_seconds() {
-		return self::WALK_SECONDS;
-	}
-
-	/**
-	 * Exempt shape (a): the old releases beside the live release in releases/, only when nginx's root is the live release
-	 * or below it (--public-dir=current).
-	 *
-	 * @param string $code Real path of the site's app/.
-	 *
-	 * @return array Real host directories as keys.
-	 */
-	protected function old_release_dirs( $code ) {
-		$top  = null === $this->cross_layout ? null : $this->cross_layout['top'];
-		$live = $this->live_release( $code );
-		$old  = [];
-		if ( null !== $live && null !== $top && 0 === strpos( $top . '/', $live . '/' ) ) {
-			foreach ( (array) @scandir( dirname( $live ) ) as $name ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unreadable lists nothing.
-				$dir = dirname( $live ) . '/' . $name;
-				if ( '.' !== $name && '..' !== $name && $dir !== $live && ! is_link( $dir ) && is_dir( $dir ) ) {
-					$old[ $dir ] = true;
-				}
-			}
-		}
-
-		return $old;
-	}
-
-	/**
-	 * lstat() of a manifest path on the host, only when it names the same file there: the container path maps to app/ with
-	 * no link on the way (a host lookup would resolve an absolute link against the host).
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $path Container path under /var/www/.
-	 *
-	 * @return array|false
-	 */
-	protected static function manifest_stat( $code, $path ) {
-		$host = $code . substr( rtrim( $path, '/' ), strlen( '/var/www' ) );
-		$real = @realpath( $host ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-
-		return $real === $host ? @lstat( $host ) : false; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-	}
-
-	/**
-	 * @param string $code Real path of the site's app/.
-	 * @param string $path Container path; a directory ends with `/`.
-	 *
-	 * @return string|null Real host directory it names, or null when it isn't one (then it covers nothing).
-	 */
-	protected static function manifest_dir( $code, $path ) {
-		if ( '/' !== substr( $path, -1 ) ) {
-			return null;
-		}
-		$stat = self::manifest_stat( $code, $path );
-
-		return false !== $stat && 0040000 === ( $stat['mode'] & 0170000 ) ? rtrim( $code . substr( $path, strlen( '/var/www' ) ), '/' ) : null;
-	}
-
-	/**
-	 * @param string $path Real host path.
-	 * @param string $code Real path of the site's app/.
-	 * @param array  $dirs Real host directories as keys.
-	 *
-	 * @return string|null The directory of $dirs that $path is in (any depth), or null.
-	 */
-	protected static function under_any( $path, $code, array $dirs ) {
-		for ( $dir = dirname( $path ); strlen( $dir ) >= strlen( $code ); $dir = dirname( $dir ) ) {
-			if ( isset( $dirs[ $dir ] ) ) {
-				return $dir;
-			}
-			if ( $dir === $code ) {
-				break;
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Whether uid 33 (PHP-FPM's www-data, the scanner's user) may have a permission. Only the bits are read, and only "no"
-	 * is certain: the owner class counts when uid 33 owns it, and group or other bits (which bound every ACL entry) say maybe.
-	 *
-	 * @param array|false $stat lstat().
-	 * @param int         $bit  0400 read or 0100 search, in owner position.
-	 *
-	 * @return bool
-	 */
-	protected static function uid33_may( $stat, $bit ) {
-		if ( false === $stat ) {
-			return true;
-		}
-		$mode = $stat['mode'];
-
-		return 0 !== ( $mode & ( ( $bit >> 3 ) | ( $bit >> 6 ) ) ) || ( 33 === $stat['uid'] && 0 !== ( $mode & $bit ) );
-	}
-
-	/**
-	 * Whether a regular file without a code name is code by the manifest's content sniff (rule 3 of "File manifest").
-	 *
-	 * @param string      $path       Real host path.
-	 * @param string      $name       File name.
-	 * @param array|false $stat       Its lstat().
-	 * @param bool        $searchable Whether uid 33 may reach its directory.
-	 * @param array       $rules      manifest_rules().
-	 *
-	 * @return bool
-	 */
-	protected function manifest_sniffs( $path, $name, $stat, $searchable, array $rules ) {
-		$sniff = $rules['sniff'];
-		if ( in_array( strtolower( (string) pathinfo( $name, PATHINFO_EXTENSION ) ), $sniff['exclude_extensions'], true ) || null !== self::under_any( $path, $rules['code'], $rules['skipped'] ) ) {
-			return false;
-		}
-		// A file uid 33 can't read can't run under PHP-FPM, and the scanner doesn't sniff it either.
-		if ( ! $searchable || ! self::uid33_may( $stat, 0400 ) ) {
-			return false;
-		}
-		// Non-blocking (a FIFO swapped in never hangs) and the same file the walk saw; anything else counts as code.
-		$handle = @fopen( $path, 'rbn' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unreadable fails closed.
-		if ( false === $handle ) {
-			return true;
-		}
-		$fstat = fstat( $handle );
-		if ( false === $fstat || 0100000 !== ( $fstat['mode'] & 0170000 ) || false === $stat || $fstat['dev'] !== $stat['dev'] || $fstat['ino'] !== $stat['ino'] ) {
-			fclose( $handle );
-			return true;
-		}
-		$head = fread( $handle, min( $sniff['bytes'], 1048576 ) );
-		fclose( $handle );
-
-		// A failed read or a PCRE error (false) is no proof the file isn't code.
-		return false === $head || 0 !== preg_match( $sniff['regex'], $head );
-	}
-
-	/**
-	 * @param array|null $cross cross_check() result.
-	 *
-	 * @return bool Whether the cross-check allows a positive verdict.
-	 */
-	protected static function cross_ok( $cross ) {
-		return null !== $cross && $cross['manifest'] && null === $cross['error'] && ! $cross['unlisted'] && 0 === $cross['unlisted_more'];
-	}
-
-	/**
-	 * @param array|null $cross cross_check() result.
-	 *
-	 * @return string Why the cross-check refuses a positive verdict.
-	 */
-	protected static function cross_text( $cross ) {
-		if ( null === $cross || ( ! $cross['manifest'] && null === $cross['error'] ) ) {
-			return "the scanner gave no list of the files it read (an older scanner image), so this check can't tell that it read all the site's code";
-		}
-		if ( null !== $cross['error'] ) {
-			return $cross['error'];
-		}
-		$count = count( $cross['unlisted'] ) + $cross['unlisted_more'];
-		$text  = sprintf( '%s the scanner didn\'t read: %s%s', self::count_of( $count, 'code file' ), implode( ', ', $cross['unlisted'] ), $cross['unlisted_more'] > 0 ? ", and {$cross['unlisted_more']} more" : '' );
-		if ( ! empty( $cross['changed'] ) ) {
-			$text .= sprintf( ' (%s changed while the check ran; run it again when the site is quieter)', self::count_of( $cross['changed'], 'file' ) );
-		}
-
-		return $text;
-	}
-
-	/**
-	 * Whether a link target is (in) another WordPress install: the target, any of its ancestors up to app/, or (for a
-	 * directory) any direct child holds wp-settings.php or wp-includes/. The live WordPress root doesn't count.
-	 *
-	 * @param string $code    Real path of the site's app/.
-	 * @param string $real    Real link target.
-	 * @param string $abspath Real WordPress root.
-	 *
-	 * @return bool
-	 */
-	protected static function reaches_install( $code, $real, $abspath ) {
-		$install = function ( $dir ) use ( $abspath ) {
-			return $dir !== $abspath && is_dir( $dir ) && ( is_file( "$dir/wp-settings.php" ) || is_dir( "$dir/wp-includes" ) );
-		};
-		for ( $dir = $real; strlen( $dir ) >= strlen( $code ); $dir = dirname( $dir ) ) {
-			if ( $install( $dir ) ) {
-				return true;
-			}
-			if ( $dir === $code ) {
-				break;
-			}
-		}
-		if ( is_dir( $real ) && ! is_link( $real ) ) {
-			foreach ( (array) @scandir( $real ) as $name ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unreadable lists nothing.
-				if ( '.' !== $name && '..' !== $name && ! is_link( "$real/$name" ) && $install( "$real/$name" ) ) {
-					return true;
-				}
-			}
-		}
-
-		return false;
-	}
-
-	/**
-	 * Walks a directory tree without following links, bounded in time: $visit( $path, $name, file|dir|link|other, lstat ) returns
-	 * 'stop' to stop (true also stops for a non-directory), and for a directory whether to go into it.
-	 *
-	 * @param string   $top   Real directory.
-	 * @param callable $visit See above.
-	 *
-	 * @return string|null Why the walk could not finish, or null.
-	 */
-	protected function walk_tree( $top, callable $visit ) {
-		$todo     = [ $top ];
-		$seconds  = $this->walk_seconds();
-		$deadline = microtime( true ) + $seconds;
-		while ( $todo ) {
-			$dir = array_pop( $todo );
-			if ( microtime( true ) > $deadline ) {
-				return 'it takes more than ' . $seconds . ' s to list';
-			}
-			// A long walk still answers a signal or a --cancel (run() reports cancelled then).
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
-			if ( $this->cancel_requested() ) {
-				return 'a cancel was requested';
-			}
-			$entries = @scandir( $dir ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $entries ) {
-				// Removed after its parent was listed (a cache purge): nothing to walk. Any other failure fails the walk.
-				if ( $dir !== $top && self::gone( $dir ) ) {
-					continue;
-				}
-				return self::clean( $dir ) . ' can\'t be listed';
-			}
-			foreach ( $entries as $name ) {
-				if ( '.' === $name || '..' === $name ) {
-					continue;
-				}
-				$path = "$dir/$name";
-				$stat = @lstat( $path ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-				if ( false === $stat ) {
-					if ( self::gone( $path ) ) {
-						continue;
-					}
-					// E.g. a host path longer than PATH_MAX, which PHP in the container still reaches: fail closed.
-					return self::clean( $path ) . ' can\'t be read';
-				}
-				$mode = $stat['mode'] & 0170000;
-				$type = 0120000 === $mode ? 'link' : ( 0040000 === $mode ? 'dir' : ( 0100000 === $mode ? 'file' : 'other' ) );
-				$go   = $visit( $path, $name, $type, $stat );
-				if ( 'stop' === $go || ( 'dir' !== $type && true === $go ) ) {
-					return null;
-				}
-				if ( 'dir' === $type && $go ) {
-					$todo[] = $path;
-				}
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Drops the ERROR findings of nginx-helper's bundled Predis (admin/predis.php) from the verdict, only when all hold:
-	 * it is exactly <live WordPress root>/wp-content/plugins/nginx-helper/admin/predis.php with no link on the way; it and
-	 * includes/class-nginx-helper.php are a stock released pair (NGINX_HELPER_PREDIS), so the class_exists( 'Redis' ) guard
-	 * is intact; and the running php container has the redis extension (a stopped site gets no exemption). Warnings stay.
-	 *
-	 * @param string $code   Real path of the site's app/.
-	 * @param array  $doc    Scanner summary (errors and components_with_errors are adjusted).
-	 * @param array  $report Scanner report (the component's findings and counts are adjusted).
-	 */
-	protected function ignore_unused_predis( $code, array &$doc, array &$report ) {
-		$abspath = null === $this->cross_layout ? null : $this->cross_layout['abspath'];
-		if ( ! $this->wp_layout || null === $abspath || null === $this->php_container ) {
-			return;
-		}
-		$dir = "$abspath/wp-content/plugins/nginx-helper";
-		$at  = null;
-		foreach ( $report['components'] as $i => $component ) {
-			if ( 'plugin' === $component['type'] && 'nginx-helper' === $component['slug'] && null === $component['branch'] ) {
-				foreach ( $component['findings'] as $finding ) {
-					if ( 'admin/predis.php' === $finding['file'] && 'ERROR' === $finding['type'] ) {
-						$at = $i;
-						break 2;
-					}
-				}
-			}
-		}
-		if ( null === $at ) {
-			return;
-		}
-		// Only when the scanner read every code file: the text search below covers only what it read (K6).
-		if ( ! self::cross_ok( $this->cross ) ) {
-			return;
-		}
-		// Files the scanner reported instead of reading (phar, unreadable, php_tag …) were never text-searched either (R1).
-		if ( ! empty( $doc['files_not_checked'] ) || ! empty( $report['not_checked'] ) ) {
-			return;
-		}
-		// No extra mount at all: mounted code (anywhere) is read only in the container, where it could load predis.php (F4).
-		if ( $this->mount_points ) {
-			return;
-		}
-		// Exact files at their own paths (no link on the way), each with one name only (no second name elsewhere).
-		foreach ( [ "$dir/admin/predis.php", "$dir/includes/class-nginx-helper.php" ] as $path ) {
-			$stat = @lstat( $path ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $stat || 0100000 !== ( $stat['mode'] & 0170000 ) || 1 !== $stat['nlink'] || realpath( $path ) !== $path ) {
-				return;
-			}
-		}
-		// The whole plugin is a stock release: same file list, same contents (no other file of it loads predis.php).
-		if ( ! in_array( self::dir_manifest( $dir ), self::NGINX_HELPER_RELEASES, true ) ) {
-			return;
-		}
-		// No link anywhere in app/ leads to the plugin or into it: code including the link names neither (K0).
-		if ( ! $this->no_link_into( $code, $dir ) ) {
-			return;
-		}
-		// No other code the scanner read names the plugin or predis (a literal or glob include of predis.php, F5), predis
-		// matched at a word start so that "PhpRedis" (wp-redis, EE's object cache drop-in) doesn't count. A path whose raw
-		// bytes name neither is accepted residual R-PREDIS-DYN. The plugin's own language packs are data (K1).
-		foreach ( $this->manifest_checked as $checked ) {
-			if ( 0 === strpos( $checked, 'b64:' ) ) {
-				return;
-			}
-			$host = $code . substr( $checked, strlen( '/var/www' ) );
-			if ( 0 === strpos( $host, "$dir/" ) || self::nginx_helper_l10n( $host, $abspath ) ) {
-				continue;
-			}
-			$text = @file_get_contents( $host ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- unreadable refuses.
-			if ( false === $text || 0 !== preg_match( '/(?<![a-z0-9_])predis|nginx-helper/i', $text ) ) {
-				return;
-			}
-		}
-		$run = $this->docker( [ 'docker', 'exec', $this->php_container, 'php', '-r', 'echo extension_loaded( "redis" ) ? "yes" : "no";' ], 60 );
-		if ( 0 !== $run['code'] || 'yes' !== trim( $run['stdout'] ) ) {
-			return;
-		}
-		// PHP-FPM serves the site and may load other ini files than the CLI (F6): its own module list must have redis too.
-		$fpm = $this->docker( [ 'docker', 'exec', $this->php_container, 'php-fpm', '-m' ], 60 );
-		if ( 0 !== $fpm['code'] || ! preg_match( '/^redis$/mi', $fpm['stdout'] ) ) {
-			return;
-		}
-		// php-fpm -m reads the config as it is now: the running master must have loaded redis (K19).
-		if ( ! $this->fpm_master_has_redis() ) {
-			return;
-		}
-		$component = $report['components'][ $at ];
-		$dropped   = 0;
-		foreach ( $component['findings'] as $i => $finding ) {
-			// Kept in the report, marked: the --output file still shows what was ignored.
-			if ( 'admin/predis.php' === $finding['file'] && 'ERROR' === $finding['type'] ) {
-				++$dropped;
-				$component['findings'][ $i ]['ignored'] = true;
-			}
-		}
-		$component['errors']  -= $dropped;
-		$report['components'][ $at ] = $component;
-		$doc['errors']              -= $dropped;
-		if ( 0 === $component['errors'] ) {
-			--$doc['components_with_errors'];
-		}
-		$this->ignored[] = [
-			'file'   => self::cut( self::clean( '/var/www' . substr( "$dir/admin/predis.php", strlen( $code ) ) ) ),
-			'reason' => "nginx-helper's bundled Predis isn't loaded: the redis extension is installed",
-			'count'  => $dropped,
-		];
-	}
-
-	/**
-	 * Whether no link anywhere in app/ (old releases and core included) resolves to $dir or below it. Any link this can't
-	 * follow (dangling, leaving /var/www) counts; only /dev sinks don't.
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $dir  Real directory.
-	 *
-	 * @return bool False also when app/ can't be walked.
-	 */
-	protected function no_link_into( $code, $dir ) {
-		$into  = false;
-		$error = $this->walk_tree(
-			$code,
-			function ( $path, $name, $type ) use ( $code, $dir, &$into ) {
-				if ( 'link' !== $type ) {
-					return 'dir' === $type;
-				}
-				if ( in_array( (string) @readlink( $path ), self::DEV_SINKS, true ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is no sink.
-					return false;
-				}
-				// PHP resolves a dangling link's `..` as text (missing/../../plugins/nginx-helper/... loads), so any counts (R0). Case
-				// is folded for case-insensitive filesystems (R3).
-				$target = self::resolve_in( $code, substr( $path, strlen( $code ) + 1 ) );
-				if ( null === $target || strtolower( $target ) === strtolower( $dir ) || 0 === strpos( strtolower( $target ), strtolower( "$dir/" ) ) ) {
-					$into = true;
-					return 'stop';
-				}
-				return false;
-			}
-		);
-
-		return null === $error && ! $into;
-	}
-
-	/**
-	 * Whether a file is a WordPress language pack of nginx-helper that is data only: exactly
-	 * <WordPress root>/wp-content/languages/plugins/nginx-helper-<locale>.l10n.php, a regular file with one name and no link
-	 * on the way, holding `<?php return` one array of string, int, float and bool literals (nested arrays allowed) `;`.
-	 *
-	 * @param string $host    Host path.
-	 * @param string $abspath Real WordPress root.
-	 *
-	 * @return bool
-	 */
-	protected static function nginx_helper_l10n( $host, $abspath ) {
-		if ( dirname( $host ) !== "$abspath/wp-content/languages/plugins" || ! preg_match( '/\Anginx-helper-[a-z]{2,3}(?:_[A-Z]{2})?(?:_[a-z0-9]+)?\.l10n\.php\z/', basename( $host ) ) ) {
-			return false;
-		}
-		$stat = @lstat( $host ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $stat || 0100000 !== ( $stat['mode'] & 0170000 ) || 1 !== $stat['nlink'] || $stat['size'] > self::L10N_MAX || realpath( $host ) !== $host ) {
-			return false;
-		}
-		$text = @file_get_contents( $host, false, null, 0, self::L10N_MAX + 1 ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $text || strlen( $text ) > self::L10N_MAX ) {
-			return false;
-		}
-		$tokens = [];
-		foreach ( @token_get_all( $text ) as $token ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- PHP 7.4 warns on broken input, which refuses anyway.
-			if ( ! is_array( $token ) || T_WHITESPACE !== $token[0] ) {
-				$tokens[] = $token;
-			}
-		}
-		if ( ! isset( $tokens[1] ) || ! is_array( $tokens[0] ) || T_OPEN_TAG !== $tokens[0][0] || 0 !== strncasecmp( $tokens[0][1], '<?php', 5 ) || ! is_array( $tokens[1] ) || T_RETURN !== $tokens[1][0] ) {
-			return false;
-		}
-		$at = 2;
-		if ( ! self::l10n_array( $tokens, $at, 0 ) ) {
-			return false;
-		}
-
-		return isset( $tokens[ $at ] ) && ';' === $tokens[ $at ] && ! isset( $tokens[ $at + 1 ] );
-	}
-
-	/**
-	 * Parses one array literal of nginx_helper_l10n() at $at: `[ items ]` or `array( items )`, items `value` or
-	 * `literal => value`, comma-separated with an optional trailing comma. Nothing else (no call, no variable) parses.
-	 *
-	 * @param array $tokens Tokens without whitespace.
-	 * @param int   $at     Position; moved past the array.
-	 * @param int   $depth  Nesting depth.
-	 *
-	 * @return bool
-	 */
-	protected static function l10n_array( array $tokens, &$at, $depth ) {
-		$literal = function ( $token ) {
-			return is_array( $token ) && ( in_array( $token[0], [ T_CONSTANT_ENCAPSED_STRING, T_LNUMBER, T_DNUMBER ], true ) || ( T_STRING === $token[0] && in_array( strtolower( $token[1] ), [ 'true', 'false' ], true ) ) );
-		};
-		$open = isset( $tokens[ $at ] ) ? $tokens[ $at ] : null;
-		if ( '[' === $open ) {
-			$close = ']';
-			++$at;
-		} elseif ( is_array( $open ) && T_ARRAY === $open[0] && isset( $tokens[ $at + 1 ] ) && '(' === $tokens[ $at + 1 ] ) {
-			$close = ')';
-			$at   += 2;
-		} else {
-			return false;
-		}
-		if ( $depth > 16 ) {
-			return false;
-		}
-		while ( isset( $tokens[ $at ] ) && $close !== $tokens[ $at ] ) {
-			// An item: a literal (a key or a value), or an array value.
-			if ( $literal( $tokens[ $at ] ) ) {
-				++$at;
-				if ( isset( $tokens[ $at ] ) && is_array( $tokens[ $at ] ) && T_DOUBLE_ARROW === $tokens[ $at ][0] ) {
-					++$at;
-					if ( isset( $tokens[ $at ] ) && $literal( $tokens[ $at ] ) ) {
-						++$at;
-					} elseif ( ! self::l10n_array( $tokens, $at, $depth + 1 ) ) {
-						return false;
-					}
-				}
-			} elseif ( ! self::l10n_array( $tokens, $at, $depth + 1 ) ) {
-				return false;
-			}
-			if ( isset( $tokens[ $at ] ) && ',' === $tokens[ $at ] ) {
-				++$at;
-			} elseif ( ! isset( $tokens[ $at ] ) || $close !== $tokens[ $at ] ) {
-				return false;
-			}
-		}
-		if ( ! isset( $tokens[ $at ] ) ) {
-			return false;
-		}
-		++$at;
-
-		return true;
-	}
-
-	/**
-	 * Whether the php container's running PHP-FPM master (pid 1), which every worker forks from, is php-fpm under the image's
-	 * stock title and has phpredis mapped. A USR2 reload re-execs it in place, so its maps stay current. Anything unreadable
-	 * gives false.
-	 *
-	 * @return bool
-	 */
-	protected function fpm_master_has_redis() {
-		$run    = $this->docker( [ 'docker', 'exec', $this->php_container, 'sh', '-c', self::FPM_PROBE ], 60 );
-		$info   = [];
-		$mounts = [];
-		foreach ( 0 === $run['code'] ? explode( "\n", trim( $run['stdout'] ) ) : [] as $line ) {
-			$pair = explode( ' ', $line, 2 );
-			if ( 2 !== count( $pair ) ) {
-				continue;
-			}
-			if ( 'mount' === $pair[0] ) {
-				$mounts[] = preg_replace_callback(
-					'/\\\\([0-7]{3})/',
-					function ( $m ) {
-						return chr( octdec( $m[1] ) );
-					},
-					$pair[1]
-				);
-			} else {
-				$info[ $pair[0] ] = $pair[1];
-			}
-		}
-		if ( ! isset( $info['exe'], $info['cmdline'], $info['maps'] ) ) {
-			return false;
-		}
-		// Below /var/www only the site's volume itself and EE's admin-tools: a bind below app/ (a second name of predis.php
-		// that nlink and lstat don't show) would be one more (R2).
-		$expected = $this->admin_tools_mount ? [ '/var/www', '/var/www/htdocs/ee-admin' ] : [ '/var/www' ];
-		$below    = array_values(
-			array_filter(
-				$mounts,
-				function ( $point ) {
-					return '/var/www' === $point || 0 === strpos( $point, '/var/www/' );
-				}
-			)
-		);
-		sort( $below );
-		if ( $below !== $expected ) {
-			return false;
-		}
-		$title = base64_decode( $info['cmdline'], true );
-
-		return '/usr/local/sbin/php-fpm' === $info['exe'] && ( self::FPM_MASTER_TITLE === $title || rtrim( self::FPM_MASTER_TITLE, "\0" ) === $title ) && ctype_digit( $info['maps'] ) && (int) $info['maps'] > 0;
-	}
-
-	/**
-	 * sha256 of a directory's file list: sorted "relative path<TAB>sha256" lines, newline-terminated. Anything other than
-	 * regular files and directories (a link, a FIFO) gives null.
-	 *
-	 * @param string $dir Real directory.
-	 *
-	 * @return string|null
-	 */
-	protected static function dir_manifest( $dir ) {
-		$lines = [];
-		$todo  = [ '' ];
-		while ( $todo ) {
-			$rel     = array_pop( $todo );
-			$entries = @scandir( '' === $rel ? $dir : "$dir/$rel" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $entries ) {
-				return null;
-			}
-			foreach ( $entries as $name ) {
-				if ( '.' === $name || '..' === $name ) {
-					continue;
-				}
-				$path = '' === $rel ? $name : "$rel/$name";
-				$stat = @lstat( "$dir/$path" ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-				$mode = false === $stat ? 0 : $stat['mode'] & 0170000;
-				if ( 0040000 === $mode ) {
-					$todo[] = $path;
-				} elseif ( 0100000 === $mode && 1 === $stat['nlink'] ) {
-					// One name only: a second name elsewhere could be included without naming this directory.
-					$lines[] = $path . "\t" . hash_file( 'sha256', "$dir/$path" );
-				} else {
-					return null;
-				}
-			}
-		}
-		sort( $lines, SORT_STRING );
-
-		return hash( 'sha256', implode( "\n", $lines ) . "\n" );
-	}
-
-	/**
-	 * Waits for the next whole second and returns it: ctime has whole seconds, so every file with a ctime before it was
-	 * last changed before the scanner started.
-	 *
-	 * @return int
-	 */
-	protected function scan_start_time() {
-		$start = (int) floor( microtime( true ) ) + 1;
-		while ( microtime( true ) < $start ) {
-			usleep( 20000 );
-		}
-
-		return $start;
-	}
-
-	/**
-	 * The scanner's data-only rule (compat-scanner dataOnly()), exactly: `<?php exit; ?>`, `die();`, `exit('…'); ?>` forms
-	 * with no later open tag, read to the end up to 8 MiB.
-	 *
-	 * @param string $path Host path.
-	 *
-	 * @return bool
-	 */
-	protected static function data_only( $path ) {
-		$fh = @fopen( $path, 'rbn' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $fh ) {
-			return false;
-		}
-		$st = fstat( $fh );
-		if ( false === $st || 0100000 !== ( $st['mode'] & 0170000 ) ) {
-			fclose( $fh );
-			return false;
-		}
-		$head = (string) fread( $fh, 512 );
-		$ok   = (bool) preg_match( '/\A(?:\xEF\xBB\xBF)?<\?php\s+(?:exit|die)\s*(?:\(\s*(?:\'[^\'\\\\]*\'|"[^"\\\\$]*"|\d+)?\s*\))?\s*;?\s*(__halt_compiler\s*\(\s*\)\s*;?\s*)?\?>/i', $head, $m );
-		if ( $ok && empty( $m[1] ) ) {
-			$rest = substr( $head, strlen( $m[0] ) );
-			$read = strlen( $head );
-			while ( true ) {
-				if ( preg_match( '/<\?(?:php(?:\s|\z)|=)/i', $rest ) ) {
-					$ok = false;
-					break;
-				}
-				$more = fread( $fh, 65536 );
-				if ( false === $more || ( '' === $more && ! feof( $fh ) ) ) {
-					$ok = false;
-					break;
-				}
-				if ( '' === $more ) {
-					break;
-				}
-				$read += strlen( $more );
-				if ( $read > 8388608 ) {
-					$ok = false;
-					break;
-				}
-				$rest = substr( $rest, -5 ) . $more;
-			}
-		}
-		fclose( $fh );
-
-		return $ok;
-	}
-
-	/**
-	 * Whether a path that just failed to list or lstat was removed meanwhile (not some other error).
-	 *
-	 * @param string $path Host path.
-	 *
-	 * @return bool
-	 */
-	protected static function gone( $path ) {
-		clearstatcache( true, $path );
-		if ( false !== @lstat( $path ) || strlen( $path ) >= 4096 ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			return false;
-		}
-		$list = @scandir( dirname( $path ) ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-
-		return false === $list || ! in_array( basename( $path ), $list, true );
-	}
-
-	/**
-	 * @return int The time bound of a walk of the site's files.
-	 */
-	protected function walk_seconds() {
-		return self::WALK_SECONDS;
-	}
-
-	/**
-	 * @param string $name File name.
-	 *
-	 * @return bool Whether the scanner reads it as PHP code (its CODE_EXTENSIONS, any case).
-	 */
-	protected static function php_name( $name ) {
-		return 1 === preg_match( '/\.(?:php|inc|phtml|module|install|theme|engine|php5|php7)$/iD', $name );
-	}
-
-	/**
-	 * The PHP settings that load or change code outside the scan, wherever the site's PHP takes them from: the .user.ini
-	 * files found, the site's php.ini, conf.d/*.ini, php-fpm.conf and pool files. Every assignment counts.
-	 *
-	 * @param object     $site_data Site record.
-	 * @param string     $code      Real path of the site's app/.
-	 * @param array      $user_ini  .user.ini files found ([ path, type ] each).
-	 * @param array|null $layout    wp_layout_of() result, or null for a php site.
-	 *
-	 * @return string|null tool_error detail.
-	 */
-	protected function prepend_check( $site_data, $code, array $user_ini, $layout ) {
-		$conf  = $site_data->site_fs_path . '/config/php';
-		$files = [];
-		// php-fpm-fcgi.ini replaces php.ini for FPM when it exists; PHP's conf.d scan loads dot-files too.
-		$scanned = array_map(
-			function ( $name ) use ( $conf ) {
-				return "$conf/php/conf.d/$name";
-			},
-			preg_grep( '/\.ini$/', (array) @scandir( "$conf/php/conf.d" ) ) // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- missing is fine.
-		);
-		foreach ( array_merge( [ "$conf/php/php.ini", "$conf/php/php-fpm-fcgi.ini" ], $scanned ) as $file ) {
-			$files[ $file ] = 'ini';
-		}
-		foreach ( array_merge( [ "$conf/php-fpm.conf" ], (array) glob( "$conf/php-fpm.d/*.conf" ) ) as $file ) {
-			$files[ $file ] = 'fpm';
-		}
-		foreach ( $user_ini as list( $path, $type ) ) {
-			$files[ $path ] = 'file' === $type ? 'ini' : 'bad';
-		}
-		$app = $site_data->site_fs_path . '/app/';
-		foreach ( $files as $file => $kind ) {
-			if ( ! file_exists( $file ) && ! is_link( $file ) ) {
-				continue;
-			}
-			$shown = self::clean( str_replace( "$code/", $app, $file ) );
-			$text  = 'bad' === $kind || ! is_file( $file ) || filesize( $file ) > self::CONFIG_MAX ? false : @file_get_contents( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $text ) {
-				return "can't read $shown, which may set a file PHP runs before WordPress";
-			}
-			$settings = self::php_settings( $text, $kind );
-			$unread   = self::unread_setting( $text, $kind, $settings );
-			if ( null !== $unread ) {
-				return "$shown $unread, which this check can't confirm";
-			}
-			foreach ( $settings as list( $key, $value, $quoted ) ) {
-				if ( ! $this->php_setting_ok( $code, $key, $value, $layout, $quoted ) ) {
-					return "$shown sets $key to " . self::clean( '' === $value ? '""' : $value ) . ', which this check can\'t confirm';
-				}
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * A guarded setting php_settings() didn't read: a quoted section header (PHP takes `["a]b"] auto_prepend_file=…`, and a
-	 * quoted name may hold `]`, `;` or a newline), or a key followed by `=` more often than php_settings() found it, outside
-	 * comment lines and `;` comments.
-	 *
-	 * @param string  $text     The file's text.
-	 * @param string  $kind     ini or fpm.
-	 * @param array[] $settings php_settings() of it.
-	 *
-	 * @return string|null What it may set, or null.
-	 */
-	public static function unread_setting( $text, $kind, array $settings ) {
-		$text = str_replace( [ "\r\n", "\r" ], "\n", preg_replace( '/^\xEF\xBB\xBF/', '', $text ) );
-		if ( preg_match( '/^[ \t]*(?:\[[^\]"\'\n]*\][ \t]*)*\[[^\]\n]*["\']/m', $text ) ) {
-			return 'has a quoted section name, after which PHP may take a setting this check can\'t read';
-		}
-		$keys = [ 'auto_prepend_file', 'auto_append_file', 'opcache.preload', 'include_path', 'user_ini.filename', 'zend.multibyte', 'zend.script_encoding' ];
-		if ( 'fpm' === $kind ) {
-			array_push( $keys, 'include', 'security.limit_extensions' );
-		}
-		$lines = '';
-		foreach ( explode( "\n", $text ) as $line ) {
-			if ( ! preg_match( '/^[ \t]*[;#]/', $line ) ) {
-				$lines .= preg_replace( '/;.*$/', '', $line ) . "\n";
-			}
-		}
-		foreach ( $keys as $key ) {
-			$read = 0;
-			foreach ( $settings as $setting ) {
-				$read += $key === $setting[0] ? 1 : 0;
-			}
-			if ( preg_match_all( '/(?<![A-Za-z0-9_.])' . preg_quote( $key, '/' ) . '[ \t"\'\]]*=/i', $lines ) > $read ) {
-				return "may set $key in a form this check can't read";
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Every assignment of the settings that load or change code (auto_prepend_file, auto_append_file, opcache.preload,
-	 * include_path, user_ini.filename, zend.multibyte, zend.script_encoding) and FPM's include= and
-	 * security.limit_extensions, in file order.
+	 * Every assignment of the settings that load or change code, short_open_tag, and FPM's include=, listen and security.limit_extensions.
 	 *
 	 * @param string $text Its text.
 	 * @param string $kind ini or fpm.
 	 *
-	 * @return array[] [ key, value (unquoted), whether it was quoted ] each.
+	 * @return array[]|null [ key, value (unquoted), whether it is one quoted string, whether it is a php_admin_* ] each; null when PCRE fails.
 	 */
 	public static function php_settings( $text, $kind ) {
 		// PHP's ini scanner ends a line at \r\n, \n or a bare \r; a UTF-8 BOM before the first key is skipped.
 		$text    = str_replace( [ "\r\n", "\r" ], "\n", preg_replace( '/^\xEF\xBB\xBF/', '', $text ) );
-		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding)';
-		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`, R16).
-		$section = '(?:\[[^\]\n]*\][ \t]*)*';
-		$pattern = 'fpm' === $kind
-			? '/^[ \t]*' . $section . '(?:php(?:_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|security\.limit_extensions))[ \t]*=[ \t]*([^\n]*)$/mi'
-			: '/^[ \t]*' . $section . $keys . '()[ \t]*=[ \t]*([^\n]*)$/mi';
+		$keys    = '(auto_prepend_file|auto_append_file|opcache\.preload|include_path|user_ini\.filename|zend\.multibyte|zend\.script_encoding|short_open_tag)';
+		// PHP's scanner takes an assignment right after a section header on the same line (`[PHP] auto_prepend_file=…`).
+		$section = '(?:\[(?:' . self::INI_SECTION_PART . ')*+\][ \t]*)*';
+		$pool    = '(?:php(_admin)?_(?:value|flag)[ \t]*\[[ \t]*["\']?' . $keys . '["\']?[ \t]*\]|(include|listen|security\.limit_extensions))';
+		$pattern = '/^[ \t]*' . $section . ( 'fpm' === $kind ? $pool : '()' . $keys . '()' ) . '[ \t]*=[ \t]*([^\n]*)$/mi';
 		$out     = [];
-		preg_match_all( $pattern, $text, $all, PREG_SET_ORDER );
+		if ( false === preg_match_all( $pattern, $text, $all, PREG_SET_ORDER ) ) {
+			return null;
+		}
 		foreach ( $all as $m ) {
-			$value  = trim( $m[3] );
+			$value  = trim( $m[4] );
 			$quoted = false;
 			if ( preg_match( '/^(["\'])(.*?)\1(.*)$/', $value, $q ) ) {
 				$rest = trim( $q[3] );
-				// PHP joins adjacent parts ("/a".php): anything but a comment after the quote keeps the raw text, never matched.
-				$value  = '' === $rest || ';' === $rest[0] ? $q[2] : $value;
-				$quoted = true;
+				// PHP joins adjacent parts ("/a".php) and evaluates `"0" | 1`: anything but a comment after the quote keeps the raw text, never matched.
+				$quoted = '' === $rest || ';' === $rest[0];
+				$value  = $quoted ? $q[2] : $value;
 			} else {
 				$value = trim( preg_replace( '/[ \t]*;.*$/', '', $value ) );
 			}
-			$out[] = [ strtolower( '' !== $m[1] ? $m[1] : $m[2] ), $value, $quoted ];
+			// PHP's setting names are case-sensitive: it ignores `Short_Open_Tag`.
+			if ( strtolower( $m[2] ) === $m[2] ) {
+				$out[] = [ strtolower( '' !== $m[2] ? $m[2] : $m[3] ), $value, $quoted, '' !== $m[1] ];
+			}
 		}
 
 		return $out;
 	}
 
-
-	/**
-	 * @param string     $code   Real path of the site's app/.
-	 * @param string     $key    Setting.
-	 * @param string     $value  Its value.
-	 * @param array|null $layout wp_layout_of() result, or null for a php site.
-	 * @param bool       $quoted Whether the value was quoted.
-	 *
-	 * @return bool
-	 */
-	protected function php_setting_ok( $code, $key, $value, $layout, $quoted = false ) {
-		// Only the bare keywords mean "nothing" to PHP; a quoted "none", or 0, is a file name.
-		$off = '' === $value || ! $quoted && in_array( strtolower( $value ), [ 'none', 'off', 'no', 'false', 'null' ], true );
-		switch ( $key ) {
-			case 'include':
-				// php-fpm.conf of EE's images: relative before PHP 8.6, absolute from 8.6.
-				return in_array( $value, [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ], true );
-			case 'security.limit_extensions':
-				return '.php' === $value;
-			case 'user_ini.filename':
-				return '' === $value || '.user.ini' === $value;
-			case 'zend.multibyte':
-				return $off;
-			case 'auto_prepend_file':
-				break;
-			default:
-				return $off;
-		}
-		if ( $off ) {
-			return true;
-		}
-		// Resolved like the container resolves it (links first, then `..`), never collapsed as text.
-		if ( 0 !== strpos( $value, '/var/www/' ) ) {
-			return false;
-		}
-		$file = $this->site_file( $code, substr( $value, strlen( '/var/www/' ) ), self::PHP_SOURCE_MAX );
-		if ( 'ok' !== $file['state'] ) {
-			return false;
-		}
-		// EE mounts admin-tools over htdocs/ee-admin in the php container: the host file there isn't what PHP loads (R23).
-		$htdocs = self::resolve_in( $code, 'htdocs' );
-		if ( 0 === strpos( $value, '/var/www/htdocs/ee-admin/' ) || ( null !== $htdocs && 0 === strpos( $file['real'], "$htdocs/ee-admin/" ) ) ) {
-			return false;
-		}
-		if ( null === $layout ) {
-			return $this->scanned_by_php_scan( $code, $file['real'] );
-		}
-
-		// Any loader the scan reads (Wordfence's wordfence-waf.php, NinjaFirewall's, …).
-		return self::scanned_by_wp_scan( $file['real'], $layout['abspath'] );
-	}
-
-	/**
-	 * nginx and PHP-FPM settings that could run other code than the scan reads: nginx's own files (config/nginx/, conf.d/,
-	 * custom/), and php-fpm.conf's and the pools' include= (in prepend_check()).
-	 *
-	 * @param object $site_data Site record.
-	 *
-	 * @return string|null tool_error detail.
-	 */
-	protected function server_config_check( $site_data ) {
-		$dir   = $site_data->site_fs_path . '/config/nginx';
-		$files = array_merge( (array) glob( "$dir/*" ), (array) glob( "$dir/conf.d/*.conf" ), (array) glob( "$dir/custom/*.conf" ) );
-		foreach ( $files as $file ) {
-			if ( is_dir( $file ) && ! is_link( $file ) || dirname( $file ) === $dir && preg_match( '/\.(?:default|types)$|^(?:koi-|win-|uwsgi_params|scgi_params)/', basename( $file ) ) ) {
-				continue;
-			}
-			$text = is_file( $file ) && filesize( $file ) <= self::CONFIG_MAX ? @file_get_contents( $file ) : false; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $text ) {
-				return "can't read $file, which may change what nginx runs";
-			}
-			$custom = 'custom' === basename( dirname( $file ) );
-			if ( $custom && 'admin-tools.conf' === basename( $file ) && self::ADMIN_TOOLS_CONF === str_replace( "\r\n", "\n", $text ) ) {
-				continue;
-			}
-			$why = self::nginx_refusal( $text, $file === $dir . '/conf.d/main.conf', $custom );
-			if ( null !== $why ) {
-				return "$file $why, which this check can't confirm";
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * What in an nginx file could make it run other code than the scan reads.
-	 *
-	 * @param string $text   File text.
-	 * @param bool   $main   Whether it is conf.d/main.conf (its single root is read by served_root()).
-	 * @param bool   $custom Whether it is in custom/.
-	 *
-	 * @return string|null
-	 */
-	public static function nginx_refusal( $text, $main, $custom ) {
-		$text = preg_replace( '/#[^\r\n]*/', '', $text );
-		if ( preg_match( '/\bPHP_(?:ADMIN_)?VALUE\b/i', $text ) ) {
-			return 'sets PHP_VALUE';
-		}
-		preg_match_all( '/(?:^|[;{}])\s*fastcgi_param\s+(SCRIPT_FILENAME|DOCUMENT_ROOT)\s+([^;]*);/i', $text, $all, PREG_SET_ORDER );
-		foreach ( $all as $m ) {
-			$value = trim( $m[2] );
-			if ( ! in_array( $value, 'DOCUMENT_ROOT' === strtoupper( $m[1] ) ? [ '$document_root' ] : [ '$request_filename', '$document_root$fastcgi_script_name' ], true ) ) {
-				return "sets {$m[1]} to $value";
-			}
-		}
-		// Only what EE's own nginx files include, in every version EE has shipped.
-		preg_match_all( '/(?:^|[;{}])\s*include\s+([^;]+?)\s*;/', $text, $all, PREG_SET_ORDER );
-		foreach ( $all as $m ) {
-			if ( ! in_array( $m[1], self::NGINX_INCLUDES, true ) ) {
-				return "includes {$m[1]}";
-			}
-		}
-		if ( ! $main && preg_match( '/(?:^|[;{}])\s*(root|alias)\s/', $text, $m ) ) {
-			return "sets $m[1]";
-		}
-		if ( $custom && preg_match( '/(?:^|[;{}])\s*fastcgi_pass\s/', $text ) ) {
-			return 'passes requests to PHP';
-		}
-
-		return null;
-	}
-
-	/**
-	 * Code the site's php container gets from mounts below /var/www (docker-compose-custom.yml, user-docker-compose/), mounted
-	 * read-only at the same place so the scanner sees what PHP runs.
-	 *
-	 * @param object $site_data Site record.
-	 * @param string $code      Real path of the site's app/.
-	 *
-	 * @return array|string --mount arguments, or a tool_error detail.
-	 */
-	protected function extra_mounts( $site_data, $code ) {
-		$this->extra_mounts  = [];
-		$this->mount_points  = [];
-		$this->php_container = null;
-		$this->admin_tools_mount = false;
-		$ps                 = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', 'label=io.easyengine.site=' . $this->site, '--filter', 'label=com.docker.compose.service=php' ], 60 );
-		if ( 0 !== $ps['code'] ) {
-			return 'could not list the site\'s php container: ' . self::first_line( $ps['stderr'] );
-		}
-		$ids = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
-		// EE runs one php container per site; with more, which one serves a request (and what it mounts) is unknown.
-		if ( count( $ids ) > 1 ) {
-			return 'the site has more than one php container (' . count( $ids ) . '), which this check can\'t confirm';
-		}
-		$this->php_container = $ids ? $ids[0] : null;
-		if ( ! $ids ) {
-			// Not running (a disabled site): only its compose files say what it mounts.
-			foreach ( array_merge( [ $site_data->site_fs_path . '/docker-compose-custom.yml' ], (array) glob( $site_data->site_fs_path . '/user-docker-compose/*.yml' ), (array) glob( $site_data->site_fs_path . '/user-docker-compose/*.yaml' ) ) as $file ) {
-				$mounts = is_file( $file ) ? self::compose_mounts_code( $file ) : false;
-				if ( null === $mounts ) {
-					return "could not read $file; enable the site to check mounted code";
-				}
-				if ( $mounts ) {
-					return "$file may change the site's php service, which this check can only see while the site runs; enable the site and run it again";
-				}
-			}
-
-			return [];
-		}
-		$inspect = $this->docker( [ 'docker', 'inspect', '--format', '{{json .}}', $ids[0] ], 60 );
-		$info    = 0 === $inspect['code'] ? json_decode( trim( $inspect['stdout'] ), true ) : null;
-		$mounts  = isset( $info['Mounts'] ) && is_array( $info['Mounts'] ) ? $info['Mounts'] : null;
-		if ( null === $mounts ) {
-			return 'could not read the mounts of the site\'s php container';
-		}
-		$detail = $this->container_config_check( $info );
-		if ( null !== $detail ) {
-			return $detail;
-		}
-		$admin = realpath( EE_ROOT_DIR . '/admin-tools' );
-		// EE's own mounts outside /var/www: PHP's config, its logs and admin-tools' data.
-		$known = [
-			'/usr/local/etc'              => realpath( $site_data->site_fs_path . '/config/php' ),
-			'/var/log/php'                => realpath( $site_data->site_fs_path . '/logs/php' ),
-			'/etc/easyengine/admin-tools' => realpath( $site_data->site_fs_path . '/config/admin-tools' ),
-			// macOS mounts only custom.ini instead of all of config/php.
-			'/usr/local/etc/php/php/conf.d/custom.ini' => realpath( $site_data->site_fs_path . '/config/php/php/conf.d/custom.ini' ),
-		];
-		foreach ( $mounts as $mount ) {
-			$dst = isset( $mount['Destination'] ) ? rtrim( (string) $mount['Destination'], '/' ) : '';
-			$src = isset( $mount['Source'] ) ? (string) $mount['Source'] : '';
-			if ( '/var/www' === $dst ) {
-				// The code itself: it must be the volume app/ points at, or the scan would read other files than PHP runs.
-				if ( realpath( $src ) !== $code ) {
-					return 'the site\'s php container gets /var/www from ' . self::clean( $src ) . ', not the site\'s app/ (' . $code . ')';
-				}
-				continue;
-			}
-			// The New Relic daemon's socket: EE's global volume, never code.
-			if ( '/run/newrelic' === $dst && isset( $mount['Type'], $mount['Name'] ) && 'volume' === $mount['Type'] && ( defined( 'GLOBAL_NEWRELIC_DAEMON' ) ? GLOBAL_NEWRELIC_DAEMON : 'global-newrelic-daemon' ) . '_newrelic_sock' === $mount['Name'] && $this->ee_plain_volume( $mount['Name'] ) ) {
-				continue;
-			}
-			if ( isset( $known[ $dst ] ) ) {
-				if ( false === $known[ $dst ] || realpath( $src ) !== $known[ $dst ] ) {
-					return 'the site\'s php container gets ' . self::clean( $dst ) . ' from ' . self::clean( $src ) . ', not from EE\'s own directory for it';
-				}
-				continue;
-			}
-			if ( 0 !== strpos( $dst, '/var/www/' ) ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' from ' . self::clean( $src ) . ', code this check doesn\'t scan';
-			}
-			// EE's own admin tools (ee site admin-tools): not the site's code.
-			if ( '/var/www/htdocs/ee-admin' === $dst && false !== $admin && realpath( $src ) === $admin ) {
-				$this->admin_tools_mount = true;
-				continue;
-			}
-			// The mount point is in the htdocs volume (Docker made it there), so the read-only bind below can use it.
-			if ( '' === $src || false !== strpbrk( $src . $dst, ",\"\n\r" ) || ! file_exists( $src ) || null === self::resolve_in( $code, substr( $dst, strlen( '/var/www/' ) ) ) ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' from ' . self::clean( $src ) . ', which this check can\'t mount';
-			}
-			// The WordPress root and its config are read on the host before the scan: only a mount inside wp-content leaves them as read.
-			if ( $this->wp_layout && 0 !== strpos( $dst . '/', $this->scan_path . '/wp-content/' ) ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' over the WordPress files, which this check reads before it scans';
-			}
-			// Mounted code is seen only by the scanner, never by EE's app/ walk: it must land, after the kernel follows the
-			// volume's links, where the scanner walks (wp: the root's wp-content; php: not a /var/www dot entry or an old release).
-			$at = self::resolve_in( $code, substr( $dst, strlen( '/var/www/' ) ) );
-			if ( $this->wp_layout ) {
-				$content = self::resolve_in( $code, substr( $this->scan_path, strlen( '/var/www/' ) ) . '/wp-content' );
-				$outside = null === $content || 0 !== strpos( $at . '/', $content . '/' );
-			} else {
-				$top     = (string) substr( $at, strlen( $code ) + 1 );
-				$outside = '' === $top || '.' === $top[0] || null !== self::under_any( $at . '/x', $code, $this->old_release_dirs( $code ) );
-			}
-			if ( $outside ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' at ' . self::clean( '/var/www' . substr( $at, strlen( $code ) ) ) . ', where the scanner doesn\'t look';
-			}
-			// A .user.ini there is seen only inside the container: its prepend/append settings would go unchecked. A link there
-			// leads PHP to .user.ini files no walk reads (src/lnk -> /var/www/other), so any but a /dev sink refuses.
-			$user_ini = null;
-			$link     = null;
-			$error    = is_dir( $src ) ? $this->walk_tree(
-				realpath( $src ),
-				function ( $path, $name, $type ) use ( &$user_ini, &$link ) {
-					if ( '.user.ini' === $name ) {
-						$user_ini = $path;
-						return 'stop';
-					}
-					if ( 'link' === $type && ! in_array( (string) @readlink( $path ), self::DEV_SINKS, true ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is no sink.
-						$link = $path;
-						return 'stop';
-					}
-					return 'dir' === $type;
-				}
-			) : null;
-			if ( null !== $link ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' from ' . self::clean( $src ) . ', which holds a link (' . self::clean( $link ) . ") this check can't confirm";
-			}
-			if ( null !== $error || null !== $user_ini ) {
-				return 'the site\'s php container mounts ' . self::clean( $dst ) . ' from ' . self::clean( $src ) . ( null !== $user_ini ? ', which holds a .user.ini (' . self::clean( $user_ini ) . ') this check doesn\'t read' : ", which can't be looked through: $error" );
-			}
-			$this->mount_points[] = $at;
-			EE::debug( "php-compat: also mounting $src at $dst" );
-			array_push( $this->extra_mounts, '--mount', "type=bind,src=$src,dst=$dst,readonly" );
-		}
-
-		return $this->extra_mounts;
-	}
 
 	/**
 	 * Whether a named volume is a plain local volume EE made: its EasyEngine label, and no options (a bind or a remote
@@ -3244,396 +2493,18 @@ SH;
 			&& ( ! isset( $info['Driver'] ) || 'local' === $info['Driver'] ) && empty( $info['Options'] );
 	}
 
-	/**
-	 * The php container must run as EE starts it: the image's command and entrypoint, and the image's environment plus
-	 * only EE's own variables (so no PHPRC or PHP_INI_SCAN_DIR loads other PHP settings).
-	 *
-	 * @param array $info docker inspect of the container.
-	 *
-	 * @return string|null tool_error detail.
-	 */
-	protected function container_config_check( array $info ) {
-		$image = isset( $info['Image'] ) ? (string) $info['Image'] : '';
-		$run   = '' === $image ? null : $this->docker( [ 'docker', 'image', 'inspect', '--format', '{{json .Config}}', $image ], 60 );
-		$own   = null !== $run && 0 === $run['code'] ? json_decode( trim( $run['stdout'] ), true ) : null;
-		if ( ! is_array( $own ) || ! isset( $info['Config'] ) || ! is_array( $info['Config'] ) ) {
-			return 'could not read how the site\'s php container is configured';
-		}
-		$config = $info['Config'];
-		// The PHP it runs: easyengine/php8.4:<tag>; easyengine/php (latest) or any other image tells nothing.
-		$this->container_php = isset( $config['Image'] ) && preg_match( '#^easyengine/php(\d+\.\d+):#', (string) $config['Image'], $m ) ? $m[1] : null;
-		foreach ( [ 'Cmd', 'Entrypoint' ] as $key ) {
-			if ( ( isset( $config[ $key ] ) ? $config[ $key ] : null ) !== ( isset( $own[ $key ] ) ? $own[ $key ] : null ) ) {
-				return "the site's php container runs another " . strtolower( $key ) . ' than its image, which this check can\'t confirm';
-			}
-		}
-		// Both sides read files as PHP-FPM's stock user (uid 33, no other groups): another user or extra groups read others.
-		$user = isset( $own['User'] ) ? (string) $own['User'] : '';
-		if ( ( isset( $config['User'] ) ? (string) $config['User'] : '' ) !== $user ) {
-			return "the site's php container runs as another user than its image, which this check can't confirm";
-		}
-		if ( ! empty( $info['HostConfig']['GroupAdd'] ) ) {
-			return "the site's php container adds groups to its user, which this check can't confirm";
-		}
-		$image_env = [];
-		foreach ( isset( $own['Env'] ) ? (array) $own['Env'] : [] as $pair ) {
-			$image_env[ strtok( $pair, '=' ) ] = $pair;
-		}
-		foreach ( isset( $config['Env'] ) ? (array) $config['Env'] : [] as $pair ) {
-			$name = (string) strtok( $pair, '=' );
-			if ( isset( $image_env[ $name ] ) ? $image_env[ $name ] !== $pair : ! preg_match( '/^(?:WORDPRESS_DB_[A-Z_]+|DB_[A-Z_]+|MYSQL_[A-Z_]+|REDIS_HOST|USER_ID|GROUP_ID|VIRTUAL_HOST|NEWRELIC_[A-Z_]+)$/D', $name ) ) {
-				return 'the site\'s php container sets ' . self::clean( $name ) . ', which this check can\'t confirm';
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Whether a compose file may change the php service of a stopped site, read without a YAML parser (the release phar has
-	 * none): any `php` key (block or flow style, quoted or not), any merge key or anchor use, any `extends` or `include`, and
-	 * any interpolation count. Only a running container shows what PHP really gets, so this never tries to tell harmless
-	 * php settings from others.
-	 *
-	 * @param string $file Compose file.
-	 *
-	 * @return bool|null True when it may, false when it doesn't, null when it can't be read.
-	 */
-	protected static function compose_mounts_code( $file ) {
-		$text = @file_get_contents( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- null when unreadable.
-		if ( false === $text ) {
-			return null;
-		}
-		$text = preg_replace( '/(^|\s)#[^\r\n]*/', '$1', $text );
-
-		return 1 === preg_match( '/(?:^|[\s{,])["\']?php["\']?\s*:|<<\s*:|\*[A-Za-z0-9_-]|\b(?:extends|include)\s*:|\$/m', $text );
-	}
-
-
-	/**
-	 * The root nginx serves (main.conf), or the public directory in EE's record when there is no main.conf.
-	 *
-	 * @param object $site_data Site record.
-	 *
-	 * @return string Path under /var/www/htdocs, or `!<tool_error detail>`.
-	 */
-	protected function served_root( $site_data ) {
-		// `--public-dir=a//b` is stored as given; the scanner refuses `//`.
-		$db   = rtrim( preg_replace( '#/+#', '/', (string) $site_data->site_container_fs_path ), '/' );
-		$db   = '' === $db ? '/var/www/htdocs' : $db;
-		$conf = $this->nginx_conf;
-		if ( ! file_exists( $conf ) && ! is_link( $conf ) ) {
-			EE::debug( "php-compat: there is no $conf; using the public directory $db" );
-			return $db;
-		}
-		$text = is_file( $conf ) && filesize( $conf ) <= self::CONFIG_MAX ? @file_get_contents( $conf ) : false; // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $text ) {
-			return "!can't read $conf, so can't tell which directory nginx serves";
-		}
-		$text = preg_replace( '/#[^\r\n]*/', '', $text );
-		// Exactly one root, as EE writes it, and no alias; anything else is a config this check doesn't guess at.
-		$root = 1 === preg_match_all( '/(?:^|[;{}])\s*root\s+([^\s;{}]+)\s*;/', $text, $m ) ? rtrim( preg_replace( '#/+#', '/', $m[1][0] ), '/' ) : null;
-		if ( null === $root || ! preg_match( self::ROOT_PATTERN, $root ) || preg_match( '/(?:^|[;{}])\s*alias\s/', $text ) ) {
-			return "!can't tell which directory nginx serves: $conf has no single plain root";
-		}
-		if ( $root !== $db && ! $this->warned_root ) {
-			// resolve_layout() runs twice (early, then under the lock): say it once.
-			$this->warned_root = true;
-			EE::warning( sprintf( "EE's record of %s has %s as its public directory, but nginx serves %s (root in %s). Checking what nginx serves.", $this->site, $db, $root, $conf ) );
-		}
-
-		return $root;
-	}
-
-	protected function wp_cli_path( $code, $dir ) {
-		$text = $this->read_site_file( $code, $dir . '/wp-cli.yml' );
-		$text = null === $text ? null : str_replace( [ "\r\n", "\r" ], "\n", $text );
-		if ( null === $text || ! preg_match( '/^path:[ \t]*([\'"]?)([^\'"\r\n]*?)\1[ \t]*$/m', $text, $m ) || '' === $m[2] ) {
-			return null;
-		}
-		$path = $m[2];
-		if ( '/' === $path[0] ) {
-			if ( 0 !== strpos( $path . '/', '/var/www/' ) ) {
-				return null;
-			}
-			$path = substr( $path, strlen( '/var/www/' ) );
-		} else {
-			$path = $dir . '/' . $path;
-		}
-		// Never collapsed as text: a `.` or `..` segment, or `//`, isn't a path this check names.
-		if ( preg_match( '#(^|/)\.\.?(/|$)|//#', $path ) ) {
-			return null;
-		}
-		$path = trim( $path, '/' );
-
-		return preg_match( '#^htdocs(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*$#D', $path ) ? $path : null;
-	}
-
-	/**
-	 * Whether a wp scan of the WordPress directory reads this file as code: inside it, a code extension, outside core and
-	 * the directories the scanner skips (uploads, cache, upgrade, languages, upgrade-temp-backup at a content root's top;
-	 * node_modules, .git anywhere), as compat-scanner's listFiles() does.
-	 *
-	 * @param string      $real    Real host path of the file.
-	 * @param string|null $abspath Real WordPress root.
-	 *
-	 * @return bool
-	 */
-	protected static function scanned_by_wp_scan( $real, $abspath ) {
-		if ( null === $abspath || 0 !== strpos( $real, $abspath . '/' ) || ! self::php_name( basename( $real ) ) ) {
-			return false;
-		}
-		$parts = explode( '/', substr( $real, strlen( $abspath ) + 1 ) );
-		if ( in_array( $parts[0], [ 'wp-admin', 'wp-includes' ], true ) || array_intersect( $parts, [ 'node_modules', '.git' ] ) ) {
-			return false;
-		}
-		if ( 1 === count( $parts ) && in_array( $parts[0], self::CORE_FILES, true ) ) {
-			return false;
-		}
-
-		return ! ( count( $parts ) > 2 && in_array( $parts[1], [ 'uploads', 'cache', 'upgrade', 'languages', 'upgrade-temp-backup' ], true ) );
-	}
-
-	/**
-	 * The wp-config.php WordPress loads: in its directory, else the parent without wp-settings.php (the real parent, as
-	 * WordPress looks; the served parent too, as the scanner looks). A file there that can't be read counts.
-	 *
-	 * @param string $code    Real path of the site's app/.
-	 * @param string $root    WordPress root relative to app/ (as served).
-	 * @param string $abspath Real WordPress root.
-	 *
-	 * @return string[] Its path relative to app/, or nothing.
-	 */
-	protected function wp_config_files( $code, $root, $abspath ) {
-		$real_root  = substr( $abspath, strlen( $code ) + 1 );
-		$candidates = [ "$real_root/wp-config.php" ];
-		foreach ( array_unique( [ dirname( $real_root ), dirname( $root ) ] ) as $parent ) {
-			$parent = '.' === $parent ? '' : "$parent/";
-			if ( null === self::resolve_in( $code, "{$parent}wp-settings.php" ) ) {
-				$candidates[] = "{$parent}wp-config.php";
-			}
-		}
-		foreach ( $candidates as $candidate ) {
-			if ( 'absent' !== $this->site_file( $code, $candidate, self::PHP_SOURCE_MAX )['state'] ) {
-				return [ $candidate ];
-			}
-		}
-
-		return [];
-	}
-
-	/**
-	 * The WP-CLI configs `wp` reads when run from the site root, the served root or the WordPress root: wp-cli.yml and
-	 * wp-cli.local.yml in each directory from app/ down to each of them (as written and as resolved, since WP-CLI looks
-	 * upwards from the real working directory). Deeper ones apply only to a `wp` run from inside them (residual R-WPCLI-CWD).
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param array  $dirs Directories, relative to app/ or real host paths; null entries are skipped.
-	 *
-	 * @return string[] Config files relative to app/.
-	 */
-	protected static function wp_cli_chain( $code, array $dirs ) {
-		$files = [];
-		foreach ( $dirs as $dir ) {
-			if ( null === $dir ) {
-				continue;
-			}
-			$dir = 0 === strpos( $dir . '/', $code . '/' ) ? substr( $dir, strlen( $code ) + 1 ) : $dir;
-			for ( $dir = trim( (string) $dir, '/' ); ; $dir = dirname( $dir ) ) {
-				$dir = '.' === $dir ? '' : $dir;
-				foreach ( self::WP_CLI_CONFIGS as $name ) {
-					$files[] = ltrim( "$dir/$name", '/' );
-				}
-				if ( '' === $dir ) {
-					break;
-				}
-			}
-		}
-
-		return array_values( array_unique( $files ) );
-	}
-
-	/**
-	 * WP-CLI configs (wp_cli_chain(), and the www-data user's .wp-cli/config.yml), exact shapes only (review of a1b8fb53):
-	 * each is a regular file, not a link; every line is blank, a comment starting with `#` in column 0, `key: value` with
-	 * key in WP_CLI_KEYS and value matching `[A-Za-z0-9_./:@-]+` (no quotes, anchors, aliases, flow, comments or spaces), or
-	 * an `apache_modules:` block list of module names. `path` must be one of the texts EE writes for this WordPress root
-	 * (`<dir>`, `<dir>/`, `/var/www/htdocs/<dir>`, with or without the slash; `/var/www/htdocs[/]` for htdocs), never a
-	 * number Spyc would coerce; relative to the file's directory it must lead to the live root, and the wp-config.php
-	 * WP-CLI then loads must be the one this check validated.
-	 *
-	 * @param string      $code Real path of the site's app/.
-	 * @param string|null $live Real path `path:` must lead to.
-	 * @param string      $app  The site's app/ with a trailing slash, for messages.
-	 * @param string      $root The WordPress root (php: the served root) relative to app/, as written.
-	 *
-	 * @return string|null tool_error detail.
-	 */
-	protected function wp_cli_config_check( $code, $live, $app, $root ) {
-		$dir   = 'htdocs' === $root ? '' : ( 0 === strpos( $root, 'htdocs/' ) ? substr( $root, strlen( 'htdocs/' ) ) : null );
-		$texts = null === $dir ? [] : ( '' === $dir ? [ '/var/www/htdocs', '/var/www/htdocs/' ] : [ $dir, "$dir/", "/var/www/htdocs/$dir", "/var/www/htdocs/$dir/" ] );
-		foreach ( array_unique( array_merge( [ self::WP_CLI_HOME ], $this->wp_cli_files ) ) as $file ) {
-			// The directory as the container resolves it; the file itself must be a regular file there, never a link.
-			$base = self::resolve_in( $code, dirname( $file ), $why );
-			if ( null === $base ) {
-				if ( 'missing' === $why ) {
-					continue;
-				}
-				return "can't read $app$file, a WP-CLI config: it is reached through a link this check can't follow the way the container does";
-			}
-			$path = $base . '/' . basename( $file );
-			$stat = @lstat( $path ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-			if ( false === $stat ) {
-				continue;
-			}
-			if ( 0100000 !== ( $stat['mode'] & 0170000 ) ) {
-				return "$app$file, a WP-CLI config, is a link or not a regular file, which this check doesn't accept";
-			}
-			$found = $this->site_file( $code, substr( $path, strlen( $code ) + 1 ) );
-			if ( 'ok' !== $found['state'] ) {
-				return "can't read $app$file, a WP-CLI config: {$found['detail']}";
-			}
-			$list = false;
-			foreach ( explode( "\n", str_replace( "\r\n", "\n", $found['source'] ) ) as $n => $line ) {
-				if ( '' === trim( $line, " \t" ) || '#' === substr( $line, 0, 1 ) ) {
-					continue;
-				}
-				// apache_modules: a block list of module names; nothing else may be nested.
-				if ( $list && preg_match( '/^ +- [A-Za-z0-9_.-]+$/D', $line ) ) {
-					continue;
-				}
-				$list = 'apache_modules:' === $line;
-				if ( $list ) {
-					continue;
-				}
-				if ( ! preg_match( '/^(' . implode( '|', self::WP_CLI_KEYS ) . '): ([A-Za-z0-9_.\/:@-]+)$/D', $line, $m ) ) {
-					return sprintf( '%s%s line %d isn\'t a WP-CLI setting this check accepts (only %s as plain values, and an apache_modules list): %s', $app, $file, $n + 1, implode( ', ', self::WP_CLI_KEYS ), self::clean( substr( trim( $line ), 0, 60 ) ) );
-				}
-				if ( 'path' !== $m[1] ) {
-					continue;
-				}
-				$value = $m[2];
-				// Only the texts EE writes; Spyc would turn 1e1, 0x2 and the like into numbers.
-				// Spyc turns 1e1, 0x2 and the YAML booleans and null into other values.
-				$ok = in_array( $value, $texts, true ) && ! is_numeric( $value ) && ! preg_match( '/^0x/i', $value ) && ! preg_match( '/^(true|on|yes|y|false|off|no|n|null|~)$/iD', $value );
-				// Relative to the directory the file is in, as WP-CLI reads it; /var/www/… is the site's app/.
-				$text = '/' === $value[0] ? $value : '/var/www' . substr( $base, strlen( $code ) ) . '/' . $value;
-				$to   = $ok && 0 === strpos( $text . '/', '/var/www/' ) ? self::resolve_in( $code, substr( $text, strlen( '/var/www/' ) ) ) : null;
-				$ok   = $ok && null !== $live && $to === $live;
-				// The wp-config.php WP-CLI loads for that path (its own, else the textual parent's) must be the validated one.
-				if ( $ok && $this->wp_layout ) {
-					$own    = self::resolve_in( $code, substr( rtrim( $text, '/' ), strlen( '/var/www/' ) ) . '/wp-config.php' );
-					$parent = substr( dirname( rtrim( $text, '/' ) ), strlen( '/var/www' ) );
-					$up     = self::resolve_in( $code, ltrim( $parent . '/wp-config.php', '/' ) );
-					$loads  = null !== $own && is_file( $own ) ? $own : ( null !== $up && is_file( $up ) && null === self::resolve_in( $code, ltrim( $parent . '/wp-settings.php', '/' ) ) ? $up : null );
-					$ok     = null === $loads || $loads === $this->loaded_config;
-				}
-				if ( ! $ok ) {
-					return sprintf( '%s%s sets path: %s, which isn\'t a path this check accepts for the WordPress it scans', $app, $file, self::clean( $value ) );
-				}
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Whether a php site's scan reads this file as code: in htdocs, a code extension, outside node_modules and .git, and
-	 * not in an old release beside the live one behind a `current` link (the scanner's oldReleases()).
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $real Real host path of the file.
-	 *
-	 * @return bool
-	 */
-	protected function scanned_by_php_scan( $code, $real ) {
-		$htdocs = self::resolve_in( $code, 'htdocs' );
-		if ( null === $htdocs || 0 !== strpos( $real, "$htdocs/" ) || ! self::php_name( basename( $real ) ) ) {
-			return false;
-		}
-		$parts = explode( '/', substr( $real, strlen( $htdocs ) + 1 ) );
-		if ( array_intersect( $parts, [ 'node_modules', '.git' ] ) ) {
-			return false;
-		}
-		// The same old releases exempt shape (a) leaves unread; without a `current` link the scanner reads every release.
-		return null === self::under_any( $real, $code, $this->old_release_dirs( $code ) );
-	}
-
-	/**
-	 * A file under app/ as the scanner container sees it, never from outside app/, never more than $max bytes, and only a
-	 * regular file (a FIFO is never opened).
-	 *
-	 * @param string $code Real path of the site's app/.
-	 * @param string $rel  Path relative to app/.
-	 * @param int    $max  Size cap.
-	 *
-	 * @return array [ state => absent ] when nothing is there; [ state => bad, detail ] when something is there that can't
-	 *               be read as a regular file inside app/; [ state => ok, real, source ].
-	 */
-	protected function site_file( $code, $rel, $max = self::CONFIG_MAX ) {
-		$real = self::resolve_in( $code, $rel );
-		if ( null === $real ) {
-			// Nothing at all, or something (a link on the way) that leaves app/ or can't be resolved.
-			if ( preg_match( '/[\x00-\x1F\x7F]/', $rel ) ) {
-				return [ 'state' => 'bad', 'detail' => 'its path has control characters' ];
-			}
-			for ( $path = rtrim( "$code/$rel", '/' ); strlen( $path ) > strlen( $code ); $path = dirname( $path ) ) {
-				if ( is_link( $path ) ) {
-					return [ 'state' => 'bad', 'detail' => 'is reached through a link that leaves the site\'s files or goes nowhere' ];
-				}
-			}
-			return file_exists( "$code/$rel" ) ? [ 'state' => 'bad', 'detail' => 'can\'t be resolved' ] : [ 'state' => 'absent' ];
-		}
-		$stat = @lstat( $real ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $stat || 0100000 !== ( $stat['mode'] & 0170000 ) ) {
-			return [ 'state' => 'bad', 'detail' => 'is not a regular file' ];
-		}
-		$handle = @fopen( $real, 'rb' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is handled.
-		if ( false === $handle ) {
-			return [ 'state' => 'bad', 'detail' => 'can\'t be opened' ];
-		}
-		$fstat = fstat( $handle );
-		$text  = $fstat && 0100000 === ( $fstat['mode'] & 0170000 ) && $fstat['ino'] === $stat['ino'] ? stream_get_contents( $handle, $max + 1 ) : false;
-		fclose( $handle );
-		if ( false === $text ) {
-			return [ 'state' => 'bad', 'detail' => 'changed while it was read' ];
-		}
-		if ( strlen( $text ) > $max ) {
-			return [ 'state' => 'bad', 'detail' => 'is larger than ' . self::size( $max ) . ', more than this check reads' ];
-		}
-
-		return [ 'state' => 'ok', 'real' => $real, 'source' => $text ];
-	}
-
-	/**
-	 * @param string $code Real path of the site's app/.
-	 * @param string $rel  Path relative to app/.
-	 * @param int    $max  Size cap.
-	 *
-	 * @return string|null The file's text; null when it isn't there or can't be read.
-	 */
-	protected function read_site_file( $code, $rel, $max = self::CONFIG_MAX ) {
-		$file = $this->site_file( $code, $rel, $max );
-
-		return 'ok' === $file['state'] ? $file['source'] : null;
-	}
 
 	/**
 	 * Resolves a path under app/ as the container sees it: a link to /var/www/... points into app/.
 	 *
-	 * @param string      $code Real path of the site's app/.
-	 * @param string      $rel  Path relative to app/.
-	 * @param string|null $why  Set on null: 'missing' (the kernel can't follow it either) or 'escape' (it leaves app/, or
-	 *                          this can't tell where the kernel would take it, e.g. /var/www/../www or /proc/self/root).
-	 * @param array|null  $passed Set to the links passed on the way (their real-location host paths).
+	 * @param string $code Real path of the site's app/.
+	 * @param string $rel  Path relative to app/.
 	 *
 	 * @return string|null Real host path inside app/, or null when it doesn't exist or leaves app/.
 	 */
-	public static function resolve_in( $code, $rel, &$why = null, &$passed = null ) {
-		$why    = 'escape';
-		$passed = [];
+	public static function resolve_in( $code, $rel ) {
 		// Path text from the site's files: a NUL or another control character is never a real path here.
-		if ( preg_match( '/[\x00-\x1F\x7F]/', $rel ) ) {
+		if ( preg_match( '/[' . self::CONTROL_CHARS . ']/', $rel ) ) {
 			return null;
 		}
 		$todo = array_values( array_filter( explode( '/', $rel ), 'strlen' ) );
@@ -3653,34 +2524,29 @@ SH;
 			}
 			$path = $code . '/' . implode( '/', array_merge( $done, [ $part ] ) );
 			if ( is_link( $path ) ) {
-				$passed[] = $path;
 				$target = readlink( $path );
 				if ( ++$hops > 40 ) {
-					$why = 'missing';
 					return null;
 				}
-				if ( false === $target || preg_match( '/[\x00-\x1F\x7F]/', $target ) ) {
+				if ( false === $target || preg_match( '/[' . self::CONTROL_CHARS . ']/', $target ) ) {
 					return null;
 				}
 				if ( '/' === substr( $target, 0, 1 ) ) {
-					if ( 0 !== strpos( $target . '/', '/var/www/' ) ) {
+					$target = self::www_rel( rtrim( $target, '/' ) );
+					if ( null === $target ) {
 						return null;
 					}
-					$done   = [];
-					$target = substr( $target, strlen( '/var/www' ) );
+					$done = [];
 				}
 				$todo = array_merge( array_values( array_filter( explode( '/', $target ), 'strlen' ) ), $todo );
 				continue;
 			}
 			// Only a directory can be passed through, as in the kernel.
 			if ( ! file_exists( $path ) || ( $todo && ! is_dir( $path ) ) ) {
-				$why = 'missing';
 				return null;
 			}
 			$done[] = $part;
 		}
-
-		$why = null;
 
 		return rtrim( $code . '/' . implode( '/', $done ), '/' );
 	}
@@ -3727,85 +2593,42 @@ SH;
 		if ( false === $handle ) {
 			return false;
 		}
-		$restore = flock( $handle, LOCK_SH | LOCK_NB ) && ! flock( $handle, LOCK_EX | LOCK_NB );
+		// A restore holds its shared lock for minutes; another php-compat run's probe holds one for microseconds.
+		for ( $try = 1; $try <= 3; $try++ ) {
+			$restore = flock( $handle, LOCK_SH | LOCK_NB ) && ! flock( $handle, LOCK_EX | LOCK_NB );
+			flock( $handle, LOCK_UN );
+			if ( ! $restore || 3 === $try ) {
+				break;
+			}
+			usleep( 100000 );
+		}
 		fclose( $handle );
 
 		return $restore;
 	}
 
 	/**
-	 * For `ee site restore`: whether an estimate of the site runs now (it holds its lock file exclusive).
-	 *
-	 * @param string $site Site name.
-	 *
-	 * @return bool
-	 */
-	public static function estimate_running( $site ) {
-		$handle = @fopen( EE_ROOT_DIR . '/tmp/' . self::TEMP_DIR . "/.estimate-lock/$site", 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- missing: none ran.
-		if ( false === $handle ) {
-			return false;
-		}
-		$running = ! flock( $handle, LOCK_SH | LOCK_NB );
-		fclose( $handle );
-
-		return $running;
-	}
-
-	/**
-	 * @return bool|null False when another estimate of the site holds the lock; null when the lock file can't be made.
-	 */
-	protected function lock_estimate() {
-		$parent = $this->temp_parent();
-		$path   = null === $parent ? null : $this->control_path( $parent, 'estimate-lock' );
-		// Not in the per-site directory, whose leftovers a scan removes.
-		$handle = null === $path ? false : @fopen( $path, 'ce' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- handled below.
-		if ( false === $handle ) {
-			return null;
-		}
-		if ( ! flock( $handle, LOCK_EX | LOCK_NB, $would_block ) ) {
-			fclose( $handle );
-			if ( ! $would_block ) {
-				EE::debug( "Could not lock the estimate of {$this->site}; running without the lock." );
-
-				return true;
-			}
-
-			return false;
-		}
-		$this->lock = $handle;
-
-		return true;
-	}
-
-	/**
-	 * @param string $name Container name.
+	 * @param string      $name Container name or ID.
+	 * @param string|null $id   Set to its ID when it exists.
 	 *
 	 * @return string|false running, exited, unknown (docker failed or timed out), or false when there is none.
 	 */
-	protected function container_status( $name ) {
-		$run = $this->docker( [ 'docker', 'inspect', '--format', '{{.State.Running}}', $name ], 60 );
+	protected function container_status( $name, &$id = null ) {
+		$run = $this->docker( [ 'docker', 'inspect', '--format', '{{.State.Running}} {{.Id}}', $name ], 60 );
 		if ( 0 === $run['code'] ) {
-			return 'true' === trim( $run['stdout'] ) ? 'running' : 'exited';
+			list( $running, $id ) = explode( ' ', trim( $run['stdout'] ) . ' ', 2 );
+			$id                   = trim( $id );
+
+			return 'true' === $running ? 'running' : 'exited';
 		}
 		// Only Docker's own answer means none: a daemon that fails or hangs may still run it.
 		return 1 === $run['code'] && preg_match( '/no such (object|container)/i', $run['stderr'] ) ? false : 'unknown';
 	}
 
 	/**
-	 * @param string $name Container name.
-	 *
-	 * @return string|null Id of the container when it is running.
-	 */
-	protected function running_container_id( $name ) {
-		$run = $this->docker( [ 'docker', 'inspect', '--format', '{{.State.Running}} {{.Id}}', $name ], 60 );
-
-		return 0 === $run['code'] && 1 === preg_match( '/^true ([0-9a-f]{64})$/', trim( $run['stdout'] ), $m ) ? $m[1] : null;
-	}
-
-	/**
 	 * Remove a container if it still exists and confirm it is gone.
 	 *
-	 * @param string $name Container name.
+	 * @param string $name Container name or ID.
 	 *
 	 * @return bool
 	 */
@@ -3823,37 +2646,48 @@ SH;
 	}
 
 	/**
-	 * Pull the pinned tag before each check, so a host never keeps an outdated image under it (a tag can be rebuilt); a local
-	 * copy serves when the pull fails. Most servers never run a check, so a fresh install doesn't pull it.
+	 * Use the pinned scanner image when its contract label is the one this EasyEngine reads; pull it only when it is
+	 * missing or the label differs, so a host contacts the registry once per tag and contract.
 	 *
 	 * @param string $image Image with tag.
 	 *
-	 * @return string|null tool_error detail, or null when the image is there.
+	 * @return string|null tool_error detail, or null when the image is there and matches.
 	 */
 	protected function ensure_image( $image ) {
-		$inspect = $this->docker( [ 'docker', 'image', 'inspect', '--format', '{{.Id}} {{len .RepoDigests}}', $image ], 60 );
-		$present = 0 === $inspect['code'];
-		// Built here, never pulled (no registry digest): a local test build, which a pull would replace.
-		if ( $present && preg_match( '/^\S+ 0$/', trim( $inspect['stdout'] ) ) ) {
-			EE::debug( "Using the local build of $image." );
-
+		$contract = $this->image_contract( $image );
+		if ( self::CONTRACT === $contract ) {
 			return null;
 		}
+		$mismatch = "the scanner image doesn't match this EasyEngine; run `docker pull $image` and try again";
+		$timeout  = null === $contract ? self::PULL_TIMEOUT : self::REPULL_TIMEOUT;
 		EE::debug( "Pulling $image." );
-		$pull = $this->docker( [ 'docker', 'pull', '--quiet', $image ], $present ? self::REPULL_TIMEOUT : self::PULL_TIMEOUT, true );
-		if ( 0 === $pull['code'] && ! $pull['timed_out'] ) {
-			$this->remove_other_tags( $image );
+		$pull = $this->docker( [ 'docker', 'pull', '--quiet', $image ], $timeout, true );
+		if ( 0 !== $pull['code'] || $pull['timed_out'] ) {
+			$why = $pull['timed_out'] ? "timed out after $timeout s" : self::first_line( $pull['stderr'] );
+			if ( null !== $contract ) {
+				return $mismatch;
+			}
 
+			return 'image pull failed' . ( '' === $why ? '' : ": $why" );
+		}
+		$this->remove_other_tags( $image );
+
+		return self::CONTRACT === $this->image_contract( $image ) ? null : $mismatch;
+	}
+
+	/**
+	 * @param string $image Image with tag.
+	 *
+	 * @return string|null Its contract label, '' when it has none, or null when the image isn't there.
+	 */
+	protected function image_contract( $image ) {
+		$run = $this->docker( [ 'docker', 'image', 'inspect', '--format', '{{json .Config.Labels}}', $image ], 60 );
+		if ( 0 !== $run['code'] ) {
 			return null;
 		}
-		$why = $pull['timed_out'] ? 'timed out after ' . ( $present ? self::REPULL_TIMEOUT : self::PULL_TIMEOUT ) . ' s' : self::first_line( $pull['stderr'] );
-		if ( $present ) {
-			EE::debug( "Could not pull $image ($why); using the local copy." );
+		$labels = json_decode( trim( $run['stdout'] ), true );
 
-			return null;
-		}
-
-		return 'image pull failed' . ( '' === $why ? '' : ": $why" );
+		return isset( $labels[ self::CONTRACT_LABEL ] ) && is_string( $labels[ self::CONTRACT_LABEL ] ) ? $labels[ self::CONTRACT_LABEL ] : '';
 	}
 
 	/**
@@ -3944,9 +2778,7 @@ SH;
 				return;
 			}
 			usleep( 100000 );
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
+			$this->dispatch_signals();
 		}
 		$this->image_lock = $handle;
 	}
@@ -3963,6 +2795,7 @@ SH;
 		if ( null === $parent ) {
 			return null;
 		}
+		$this->remove_orphans( $parent );
 		$site_dir = $parent . '/' . $this->site;
 		if ( ! $this->own_dir( $site_dir ) ) {
 			EE::debug( "Refusing $site_dir as a temporary directory: not a directory of this user with mode 0700." );
@@ -4002,6 +2835,33 @@ SH;
 		foreach ( array_diff( (array) @scandir( $site_dir ), [ '.', '..', false ] ) as $entry ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- an unreadable dir has nothing to remove.
 			EE::debug( "Removing the leftover temporary directory $site_dir/" . self::clean( $entry ) . '.' );
 			$this->remove_tree( "$site_dir/$entry" );
+		}
+	}
+
+	/**
+	 * Remove the per-site directories of sites deleted since, which a delete keeps when it can't stop their container.
+	 *
+	 * @param string $parent temp_parent().
+	 */
+	protected function remove_orphans( $parent ) {
+		foreach ( self::entries( $parent ) as $site ) {
+			// A container still there may still write to its /out.
+			if ( '.' !== $site[0] && ! Site::find( $site ) && false === $this->container_status( $this->container_name( $site ) ) ) {
+				EE::debug( 'Removing the temporary directory of the deleted site ' . self::clean( $site ) . '.' );
+				$this->remove_tree( "$parent/$site" );
+			}
+		}
+	}
+
+	/**
+	 * Remove the directory holding the site's scan /out directories. Only with the site lock held and the scan container removed.
+	 *
+	 * @param string $parent temp_parent().
+	 */
+	protected function remove_site_temp( $parent ) {
+		$dir = "$parent/{$this->site}";
+		if ( is_dir( $dir ) && ! is_link( $dir ) ) {
+			$this->remove_tree( $dir );
 		}
 	}
 
@@ -4123,8 +2983,8 @@ SH;
 			);
 			// wait() never dispatches signals, so poll: SIGTERM/SIGINT then reach the command's handlers, whose exit runs cleanup().
 			for ( $tick = 0; $process->isRunning(); $tick++ ) {
-				if ( ! $this->cleaning && function_exists( 'pcntl_signal_dispatch' ) ) {
-					null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
+				if ( ! $this->cleaning ) {
+					$this->dispatch_signals();
 				}
 				// A cancelled scan stops whatever it runs (a pull, rm, the scan itself) within about 0.2 s; cleanup() always finishes.
 				if ( ! $this->cleaning && 0 === $tick % 10 && $this->cancel_requested() ) {
@@ -4250,6 +3110,9 @@ SH;
 		if ( count( $report['components'] ) !== $doc['components_checked'] || count( $report['not_checked'] ) !== $doc['files_not_checked'] ) {
 			return false;
 		}
+		if ( ! self::valid_installs_and_phars( $report ) ) {
+			return false;
+		}
 		$errors      = 0;
 		$warnings    = 0;
 		$with_errors = 0;
@@ -4287,6 +3150,47 @@ SH;
 		}
 
 		return $errors === $doc['errors'] && $warnings === $doc['warnings'] && $with_errors === $doc['components_with_errors'];
+	}
+
+	/**
+	 * A missing or malformed key here must never read as "no WordPress" or "no phar".
+	 *
+	 * @param array $report Decoded report.
+	 *
+	 * @return bool Whether wordpress_installs (at most one live), excluded_old_releases, phars and phar_named_by are well-formed.
+	 */
+	private static function valid_installs_and_phars( array $report ) {
+		$keys = [ 'wordpress_installs', 'excluded_old_releases', 'phars', 'phar_named_by' ];
+		if ( array_diff( $keys, array_keys( $report ) ) ) {
+			return false;
+		}
+		$lists = [ $report['wordpress_installs'], $report['phars'], $report['excluded_old_releases'] ];
+		if ( array_filter( $lists, 'is_array' ) !== $lists || ! self::all_strings( $report['excluded_old_releases'] ) ) {
+			return false;
+		}
+		$live = 0;
+		foreach ( $report['wordpress_installs'] as $install ) {
+			$valid = isset( $install['dir'], $install['version'], $install['live'] ) && is_string( $install['dir'] );
+			if ( ! $valid || ! is_string( $install['version'] ) || ! is_bool( $install['live'] ) ) {
+				return false;
+			}
+			$live += $install['live'] ? 1 : 0;
+		}
+		$named = $report['phar_named_by'];
+		if ( $live > 1 || ! self::all_strings( $report['phars'] ) ) {
+			return false;
+		}
+
+		return null === $named || ( is_string( $named ) && [] === $report['phars'] );
+	}
+
+	/**
+	 * @param array $list List.
+	 *
+	 * @return bool Whether every item is a string.
+	 */
+	private static function all_strings( array $list ) {
+		return count( array_filter( $list, 'is_string' ) ) === count( $list );
 	}
 
 	/**
@@ -4367,13 +3271,7 @@ SH;
 	 * @return bool
 	 */
 	protected function write_report( $path, $content ) {
-		$dir = $this->output_dir['path'];
-		if ( ! $this->output_dir_unchanged( $path ) ) {
-			EE::debug( "The directory of $path changed during the check." );
-
-			return false;
-		}
-		$tmp = $dir . '/.ee-php-compat-' . bin2hex( random_bytes( 8 ) );
+		$tmp = $this->output_dir . '/.ee-php-compat-' . bin2hex( random_bytes( 8 ) );
 		// 'x' (O_EXCL) never follows or reuses an entry, and the file is written through this handle only, never reopened by name.
 		$mask   = umask( 0077 );
 		$handle = @fopen( $tmp, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- checked below.
@@ -4385,37 +3283,23 @@ SH;
 		// A default ACL on the directory replaces the umask, so set the mode, and check it on the handle before writing anything.
 		@chmod( $tmp, 0600 ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- checked below.
 		$created = fstat( $handle );
-		if ( ! $created || 0600 !== ( $created['mode'] & 07777 ) ) {
-			fclose( $handle );
-			@unlink( $tmp ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			$this->output_tmp = null;
-
-			return false;
-		}
-		$written          = 0;
-		while ( $written < strlen( $content ) ) {
+		$ok      = $created && 0600 === ( $created['mode'] & 07777 );
+		for ( $written = 0; $ok && $written < strlen( $content ); $written += $chunk ) {
 			$chunk = fwrite( $handle, substr( $content, $written, 1048576 ) );
-			if ( ! $chunk ) {
-				break;
-			}
-			$written += $chunk;
+			$ok    = (bool) $chunk;
 		}
-		$ok     = strlen( $content ) === $written && fflush( $handle );
-		$file   = fstat( $handle );
-		$target = $dir . '/' . basename( $path );
-		// lchown/lchgrp never follow a link (a setgid directory gives the file its group); the directory is checked again right before the rename.
-		$ok = $ok && ( 0 !== self::euid() || ( @lchown( $tmp, 0 ) && @lchgrp( $tmp, 0 ) ) ) && $this->output_dir_unchanged( $path ) && self::replaceable( $target ) && @rename( $tmp, $target ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported as tool_error.
+		$ok = $ok && fflush( $handle );
+		fclose( $handle );
+		$target = $this->output_dir . '/' . basename( $path );
+		// lchown/lchgrp never follow a link; a setgid directory gives the file its group.
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported as tool_error.
+		$owned = 0 !== self::euid() || ( @lchown( $tmp, 0 ) && @lchgrp( $tmp, 0 ) );
+		// phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported as tool_error.
+		$ok = $ok && $owned && self::replaceable( $target ) && @rename( $tmp, $target );
 		if ( ! $ok ) {
 			@unlink( $tmp ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
 		}
 		$this->output_tmp = null;
-		if ( $ok ) {
-			clearstatcache( true, $target );
-			$published = @lstat( $target ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- checked below.
-			// What was renamed must be the file written above; the open handle keeps its inode number from being reused.
-			$ok = $published && $file && 0100000 === ( $published['mode'] & 0170000 ) && $published['dev'] === $file['dev'] && $published['ino'] === $file['ino'];
-		}
-		fclose( $handle );
 
 		return $ok;
 	}
@@ -4441,68 +3325,25 @@ SH;
 	}
 
 	/**
-	 * @param string $dir Real path of a directory.
-	 *
-	 * @return bool Whether no other user can change its entries or those of its parents: each is owned by root or this user, and not group- or world-writable unless sticky.
-	 */
-	protected function trusted_dir( $dir ) {
-		$euid = self::euid();
-		for ( $path = $dir; ; $path = dirname( $path ) ) {
-			clearstatcache( true, $path );
-			$stat = @lstat( $path ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- checked below.
-			if ( ! $stat || 0040000 !== ( $stat['mode'] & 0170000 ) || ( 0 !== $stat['uid'] && $euid !== $stat['uid'] ) ) {
-				return false;
-			}
-			if ( ( $stat['mode'] & 0022 ) && ! ( $stat['mode'] & 01000 ) ) {
-				return false;
-			}
-			if ( '/' === $path || '.' === $path ) {
-				return '/' === $path;
-			}
-		}
-	}
-
-	/**
-	 * @param string $path --output.
-	 *
-	 * @return bool Whether its directory still resolves to the one validated at the start.
-	 */
-	protected function output_dir_unchanged( $path ) {
-		clearstatcache();
-		$real = realpath( dirname( $path ) );
-		$stat = false === $real ? false : @stat( $real ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- checked below.
-
-		return $real === $this->output_dir['path'] && $stat && $stat['dev'] === $this->output_dir['dev'] && $stat['ino'] === $this->output_dir['ino'] && $this->trusted_dir( $real );
-	}
-
-	/**
-	 * The verdict this check gives from the scanner's result: what was checked, what wasn't, and for WordPress whether its
-	 * core supports the target. Safe only with no error, nothing the scanner left unchecked, and core supporting the target.
+	 * The verdict from the scanner's result, this check's own not-checked entries and, for WordPress, whether the live
+	 * install's core supports the target. Safe only with no error, nothing unchecked, and core supporting the target.
 	 *
 	 * @param array $doc    Validated scanner summary.
 	 * @param array $report Validated report.
 	 *
-	 * @return array $doc with safe_to_upgrade, checked, not_checked (the scanner's entries) and (WordPress) wordpress set.
+	 * @return array $doc with safe_to_upgrade, checked, not_checked, ignored and, for a live WordPress, its `wordpress` key.
 	 */
 	protected function scoped( array $doc, array $report ) {
 		// Only EE sets these; the scanner can't.
-		unset( $doc['checked'], $doc['not_checked'], $doc['wordpress'], $doc['cross_check'], $doc['ignored'] );
-		$excluded = [];
-		if ( null !== $this->cross && ! empty( $this->cross['old_releases'] ) ) {
-			// Exempt shape (a): never read; looked_in is <app>/htdocs (php) or the WordPress root, so name them from app/.
-			$app = $this->app_dir();
-			foreach ( array_slice( $this->cross['old_releases'], 0, self::NOT_CHECKED_STDOUT ) as $dir ) {
-				$excluded[] = self::cut( self::clean( $app . $dir ) );
-			}
-		}
-		$doc['checked']     = [
-			'dir'                   => self::clean( (string) $this->looked_in ),
-			'components'            => $doc['components_checked'],
-			'files'                 => $doc['files_checked'],
-			// Old releases nginx doesn't serve (exempt shape (a)), never read; at most NOT_CHECKED_STDOUT names.
-			'excluded_old_releases' => $excluded,
+		unset( $doc['checked'], $doc['not_checked'], $doc['wordpress'], $doc['ignored'] );
+		$doc['checked']           = [
+			'dir'                        => self::clean( rtrim( $this->app_path, '/' ) ),
+			'components'                 => $doc['components_checked'],
+			'files'                      => $doc['files_checked'],
+			'excluded_old_releases'      => array_map( [ $this, 'host_name' ], $this->old_releases ),
+			'excluded_old_releases_more' => 0,
 		];
-		$doc['not_checked'] = array_map(
+		$doc['not_checked']       = array_map(
 			function ( $entry ) {
 				return [
 					'type'   => self::clean( $entry['type'] ),
@@ -4512,47 +3353,212 @@ SH;
 					'reason' => self::clean( $entry['reason'] ),
 				];
 			},
-			$report['not_checked']
+			array_merge( $report['not_checked'], $this->ee_not_checked() )
 		);
-		$doc['not_checked_more'] = 0;
-		$core                    = null;
-		if ( $this->wp_layout && null !== $this->wp_version ) {
-			// Core's files are never scanned; not_checked stays the scanner's own list (its type and reason values are a fixed set).
-			$core             = self::wp_supports( $this->wp_version['branch'], $this->target, $this->current_php() );
+		$doc['files_not_checked'] = count( $doc['not_checked'] );
+		$doc['not_checked_more']  = 0;
+		$core                     = $this->core_support();
+		if ( null !== $core ) {
 			$doc['wordpress'] = [
-				'version'            => self::clean( $this->wp_version['version'] ),
+				'version'            => self::clean( $this->wordpress['version'] ),
 				'supports'           => $core['supports'],
 				'minimum'            => $core['minimum'],
 				'table_newest'       => $core['table_newest'],
 				'core_files_checked' => false,
 			];
 		}
-		$doc['ignored'] = array_map(
-			function ( $entry ) {
-				return [
-					'file'   => $entry['file'],
-					'reason' => $entry['reason'],
-				];
-			},
-			$this->ignored
-		);
-		$doc['cross_check'] = null === $this->cross ? null : [
-			'manifest'      => $this->cross['manifest'],
-			'unlisted'      => $this->cross['unlisted'],
-			'unlisted_more' => $this->cross['unlisted_more'],
-			'walk'          => $this->cross['walk'],
-			'walk_error'    => $this->cross['walk_error'],
-			'changed_during_scan' => $this->cross['changed'],
-		];
+		$doc['ignored'] = [];
+		foreach ( array_keys( $this->predis_ignored ) as $file ) {
+			$doc['ignored'][] = [
+				'file'   => self::cut( $file ),
+				'reason' => "nginx-helper's bundled Predis isn't loaded: the site's php image and config load the redis extension",
+			];
+		}
+		foreach ( $this->phars as $phar ) {
+			$doc['ignored'][] = [
+				'file'   => $phar,
+				'reason' => 'phar archive, not checked: no scanned code names a phar',
+			];
+		}
 		if ( $doc['errors'] > 0 || ( null !== $core && false === $core['supports'] ) ) {
 			$doc['safe_to_upgrade'] = false;
-		} elseif ( $doc['files_not_checked'] > 0 || ( null !== $core && null === $core['supports'] ) || ! self::cross_ok( $this->cross ) ) {
+		} elseif ( $doc['files_not_checked'] > 0 || ( null !== $core && null === $core['supports'] ) ) {
 			$doc['safe_to_upgrade'] = null;
 		} else {
 			$doc['safe_to_upgrade'] = true;
 		}
 
 		return $doc;
+	}
+
+	/**
+	 * @return array[] This check's own not_checked entries in the scanner's shape; the table says why in words.
+	 */
+	protected function ee_not_checked() {
+		return array_map(
+			function ( $entry ) {
+				return [
+					'type'   => 'other',
+					'slug'   => '',
+					'branch' => null,
+					'file'   => $entry[0],
+					'reason' => 'unreadable',
+				];
+			},
+			$this->ee_entries
+		);
+	}
+
+	/**
+	 * @return array|null wp_supports() for the live WordPress, or null when the scanner found none.
+	 */
+	protected function core_support() {
+		if ( null === $this->wordpress ) {
+			return null;
+		}
+		if ( null === $this->wordpress['branch'] ) {
+			$why = "can't read the version of WordPress in " . $this->host_name( $this->wordpress['dir'] . '/wp-includes/version.php' );
+			return [
+				'supports'     => null,
+				'minimum'      => null,
+				'table_newest' => null,
+				'why'          => $why,
+			];
+		}
+
+		return self::wp_supports( $this->wordpress['branch'], $this->target, $this->current_php() );
+	}
+
+	/**
+	 * @param string $target PHP major.minor.
+	 *
+	 * @return string[] The WordPress branches whose row of WP_PHP_SUPPORT includes the target.
+	 */
+	public static function supported_branches( $target ) {
+		$branches = [];
+		foreach ( self::WP_PHP_SUPPORT as $wp => list( $low, $high ) ) {
+			if ( self::in_range( $target, $low, $high ) ) {
+				$branches[] = (string) $wp;
+			}
+		}
+
+		return $branches;
+	}
+
+	/**
+	 * Takes the live WordPress install, the other installs whose core the scanner left out, and the phars it kept as
+	 * information, from a validated report.
+	 *
+	 * @param array $report Validated report.
+	 */
+	protected function read_installs( array $report ) {
+		$this->wordpress      = null;
+		$this->other_installs = [];
+		// The scanner left out the core of every other install it didn't list as nested_wordpress (named relative to /var/www).
+		$nested = [];
+		foreach ( $report['not_checked'] as $entry ) {
+			if ( 'nested_wordpress' === $entry['reason'] ) {
+				$nested[] = '/' === substr( $entry['slug'], 0, 1 ) ? $entry['slug'] : rtrim( '/var/www/' . $entry['slug'], '/' );
+			}
+		}
+		foreach ( $report['wordpress_installs'] as $install ) {
+			if ( $install['live'] ) {
+				$this->wordpress = [
+					'dir'     => $install['dir'],
+					'version' => $install['version'],
+					'branch'  => preg_match( '/^(\d+\.\d+)/', $install['version'], $m ) ? $m[1] : null,
+				];
+			} elseif ( ! in_array( $install['dir'], $nested, true ) ) {
+				$this->other_installs[] = $install;
+			}
+		}
+		$this->phars = [];
+		foreach ( $report['phars'] as $phar ) {
+			$this->phars[] = self::cut( $this->host_name( $phar ) );
+		}
+		$this->phar_named_by = $report['phar_named_by'];
+		$this->old_releases  = $report['excluded_old_releases'];
+	}
+
+	/**
+	 * @param string $path Container path from the report.
+	 *
+	 * @return string The same place under the site's app/, cleaned; a path outside /var/www as it is.
+	 */
+	protected function host_name( $path ) {
+		$rel = self::www_rel( $path );
+
+		return self::clean( null === $rel ? $path : $this->app_path . $rel );
+	}
+
+	/**
+	 * Leaves the ERRORs of nginx-helper's bundled Predis (admin/predis.php) out of the verdict when the site's php image
+	 * and its config load the redis extension: nginx-helper then never loads Predis. Its code isn't read.
+	 *
+	 * @param array $doc    Scanner summary (errors and components_with_errors are adjusted).
+	 * @param array $report Scanner report (the component's findings and counts are adjusted).
+	 */
+	protected function ignore_unused_predis( array &$doc, array &$report ) {
+		$this->predis_counts  = null;
+		$this->predis_ignored = [];
+		$copies               = [];
+		foreach ( $report['components'] as $i => $component ) {
+			foreach ( $component['findings'] as $j => $finding ) {
+				if ( 'ERROR' === $finding['type'] && self::is_predis( $component, $finding['file'] ) ) {
+					$copies[ $i ][ $finding['file'] ][] = $j;
+				}
+			}
+		}
+		if ( ! $copies ) {
+			return;
+		}
+		// Every EasyEngine php image builds redis, and the config templates from PHP 7.0 up load it.
+		if ( null === $this->php_image ) {
+			$this->predis_counts = 'the site\'s php container isn\'t running, so its image can\'t be read';
+		} elseif ( ! preg_match( '#^easyengine/php(?:\d+\.\d+)?:#', $this->php_image ) ) {
+			$this->predis_counts = 'the site\'s php container doesn\'t run an EasyEngine image';
+		} elseif ( version_compare( $this->target, '7.0', '<' ) ) {
+			$this->predis_counts = "EasyEngine's PHP {$this->target} config doesn't load the redis extension";
+		}
+		if ( null !== $this->predis_counts ) {
+			return;
+		}
+		foreach ( $copies as $i => $files ) {
+			$component = $report['components'][ $i ];
+			foreach ( $files as $file => $errors ) {
+				foreach ( $errors as $j ) {
+					// Kept in the report, marked: the --output file still shows what was ignored.
+					$component['findings'][ $j ]['ignored'] = true;
+				}
+				$component['errors'] -= count( $errors );
+				$doc['errors']       -= count( $errors );
+				// The scanner walks the main content root's plugins as <live root>/wp-content/plugins; other components have no path.
+				$main = 'plugin' === $component['type'] && null === $component['branch'] && null !== $this->wordpress;
+				$path = $main ? $this->wordpress['dir'] . "/wp-content/plugins/{$component['slug']}/$file" : null;
+				$name = null !== $path ? $this->host_name( $path ) : self::clean( self::place( $component ) . ": $file" );
+
+				$this->predis_ignored[ $name ] = count( $errors );
+			}
+			if ( 0 === $component['errors'] ) {
+				--$doc['components_with_errors'];
+			}
+			$report['components'][ $i ] = $component;
+		}
+	}
+
+	/**
+	 * @param array  $component Report component.
+	 * @param string $file      A finding's file, relative to the component.
+	 *
+	 * @return bool Whether it is nginx-helper's bundled Predis: in the plugin, or below a plugins/ directory of another
+	 *              component (a branch root's or Bedrock's web/app/plugins scanned as a directory).
+	 */
+	protected static function is_predis( array $component, $file ) {
+		if ( 'plugin' === $component['type'] && 'nginx-helper' === $component['slug'] ) {
+			return 'admin/predis.php' === $file;
+		}
+
+		return 1 === preg_match( '#(?:^|/)plugins/nginx-helper/admin/predis\.php$#', $file );
 	}
 
 	/**
@@ -4572,8 +3578,7 @@ SH;
 	}
 
 	/**
-	 * The summary as stdout prints it: fixed-size, so not_checked keeps its first NOT_CHECKED_STDOUT entries, each string
-	 * cut to NOT_CHECKED_CHARS characters, and not_checked_more counts the rest (the --output report has them all).
+	 * The summary as stdout prints it, fixed-size: not_checked and excluded_old_releases keep their first NOT_CHECKED_STDOUT entries, cut to NOT_CHECKED_CHARS characters, and their _more keys count the rest (the --output report has them all).
 	 *
 	 * @param array $summary Full summary.
 	 *
@@ -4596,8 +3601,21 @@ SH;
 			array_slice( $all, 0, self::NOT_CHECKED_STDOUT )
 		);
 		$summary['not_checked_more'] = max( 0, count( $all ) - self::NOT_CHECKED_STDOUT );
+		// Each ignored entry is already cut; a site with many leftover phars mustn't grow stdout.
+		$summary['ignored'] = array_slice( $summary['ignored'], 0, self::NOT_CHECKED_STDOUT );
+		$old                = $summary['checked']['excluded_old_releases'];
+
+		$summary['checked']['excluded_old_releases']      = array_map( [ __CLASS__, 'cut' ], array_slice( $old, 0, self::NOT_CHECKED_STDOUT ) );
+		$summary['checked']['excluded_old_releases_more'] = max( 0, count( $old ) - self::NOT_CHECKED_STDOUT );
 
 		return $summary;
+	}
+
+	/**
+	 * @return bool Whether PHP version $target is from $low to $high.
+	 */
+	protected static function in_range( $target, $low, $high ) {
+		return version_compare( $target, $low, '>=' ) && version_compare( $target, $high, '<=' );
 	}
 
 	/**
@@ -4616,7 +3634,7 @@ SH;
 		$minimum = null;
 		$highest = '0';
 		foreach ( self::WP_PHP_SUPPORT as $wp => list( $low, $high ) ) {
-			if ( version_compare( $target, $low, '>=' ) && version_compare( $target, $high, '<=' ) ) {
+			if ( self::in_range( $target, $low, $high ) ) {
 				$minimum = (string) $wp;
 			}
 			$highest = version_compare( $high, $highest, '>' ) ? $high : $highest;
@@ -4631,10 +3649,9 @@ SH;
 		$newest   = $branches[0];
 		$oldest   = end( $branches );
 		if ( version_compare( $branch, $newest, '>' ) ) {
-			// WordPress doesn't drop a newer PHP within its support window, but may raise its floor: a newer branch supports
-			// what the newest row does only when moving up from the PHP the site runs now.
+			// WordPress may raise its PHP floor but keeps a newer PHP: a newer branch is trusted only when moving up from the site's PHP.
 			list( $low, $high ) = self::WP_PHP_SUPPORT[ $newest ];
-			if ( version_compare( $target, $low, '>=' ) && version_compare( $target, $high, '<=' ) ) {
+			if ( self::in_range( $target, $low, $high ) ) {
 				if ( null !== $current && version_compare( $target, $current, '>=' ) ) {
 					return $result( true, "WordPress $branch is newer than this check's table; WordPress $newest supports PHP $target", $minimum, $newest );
 				}
@@ -4801,18 +3818,6 @@ SH;
 	}
 
 	/**
-	 * The table, for tests and callers that want one string.
-	 *
-	 * @param array      $doc    Summary.
-	 * @param array|null $report Decoded report (ok only).
-	 *
-	 * @return string
-	 */
-	protected function table( array $doc, $report ) {
-		return implode( "\n", iterator_to_array( $this->table_lines( $doc, $report ), false ) ) . "\n";
-	}
-
-	/**
 	 * @param array      $doc    Summary.
 	 * @param array|null $report Decoded report (ok only).
 	 *
@@ -4823,7 +3828,7 @@ SH;
 		$target = $this->target;
 		switch ( $doc['status'] ) {
 			case 'busy':
-				yield "A check of $site is already running.";
+				yield "A check or an estimate of $site is already running.";
 				return;
 			case 'no_code_found':
 				yield $this->no_code_text();
@@ -4836,70 +3841,11 @@ SH;
 				return;
 		}
 
-		$tail = sprintf( '%s. %s checked.', self::count_of( $doc['warnings'], 'warning' ), self::count_of( $doc['files_checked'], 'file' ) );
-		$core = isset( $doc['wordpress'] ) && null !== $this->wp_version ? self::wp_supports( $this->wp_version['branch'], $target, $this->current_php() ) : null;
-		$why  = null === $core ? null : $core['why'];
-		if ( false === $doc['safe_to_upgrade'] ) {
-			if ( $doc['errors'] > 0 ) {
-				yield sprintf( 'Not safe to upgrade %s to PHP %s: %s in %s. %s', $site, $target, self::count_of( $doc['errors'], 'error' ), self::count_of( $doc['components_with_errors'], 'component' ), $tail );
-				if ( null !== $why ) {
-					yield ucfirst( $why ) . '.';
-				}
-			} else {
-				yield sprintf( 'Not safe to upgrade %s to PHP %s: %s. %s', $site, $target, $why, $tail );
-			}
-		} elseif ( true === $doc['safe_to_upgrade'] ) {
-			// Only what was checked: never "safe" for the whole site.
-			$what  = $this->wp_layout ? 'plugins, themes, mu-plugins, drop-ins and config' : 'all PHP';
-			$found = 0 === $doc['warnings'] ? 'problems' : 'errors';
-			$line  = sprintf( 'No PHP %s %s found in the %s checked in %s (%s in %s).', $target, $found, self::count_of( $doc['files_checked'], 'file' ), $site, $what, self::clean( (string) $this->looked_in ) );
-			if ( null !== $core ) {
-				$line .= ' ' . ( null === $why ? sprintf( 'WordPress %s supports PHP %s', $this->wp_version['branch'], $target ) : ucfirst( $why ) ) . '.';
-			}
-
-			// Exempt shape (a): what wasn't read, so the line never claims all of htdocs.
-			if ( ! $this->wp_layout && null !== $this->cross && ! empty( $this->cross['old_releases'] ) ) {
-				$app   = $this->app_dir();
-				$names = array_map(
-					function ( $dir ) use ( $app ) {
-						return self::clean( $app . $dir );
-					},
-					$this->cross['old_releases']
-				);
-				$line .= ' Old releases nginx doesn\'t serve aren\'t checked: ' . implode( ', ', $names ) . '.';
-			}
-			yield $line . ( $doc['warnings'] > 0 ? ' ' . self::count_of( $doc['warnings'], 'warning' ) . '.' : '' );
-		} else {
-			// WordPress's sentence leads only when WordPress itself is the reason (supports null); otherwise it follows.
-			$core_unknown = null !== $core && null === $core['supports'];
-			if ( $doc['files_not_checked'] > 0 ) {
-				// An entry can be a whole directory (skipped uploads/, a dot dir, a nested install): count entries.
-				$dirs  = (bool) array_filter(
-					isset( $report['not_checked'] ) ? $report['not_checked'] : [],
-					function ( $entry ) {
-						return '/' === substr( (string) $entry['file'], -1 );
-					}
-				);
-				$noun  = $dirs ? 'file or directory' : 'file';
-				$could = 1 === $doc['files_not_checked'] ? "$noun couldn't" : ( $dirs ? 'files or directories' : 'files' ) . " couldn't";
-				yield sprintf( 'Can\'t confirm %s is safe for PHP %s: %d %s be checked. %s', $site, $target, $doc['files_not_checked'], $could, $tail );
-				if ( null !== $why ) {
-					yield ucfirst( $why ) . '.';
-				}
-			} elseif ( $core_unknown ) {
-				yield sprintf( 'Can\'t confirm %s is safe for PHP %s: %s. %s', $site, $target, $why, $tail );
-			} else {
-				yield sprintf( 'Can\'t confirm %s is safe for PHP %s: %s. %s', $site, $target, self::cross_text( $this->cross ), $tail );
-				if ( null !== $why ) {
-					yield ucfirst( $why ) . '.';
-				}
-			}
-			if ( ( $doc['files_not_checked'] > 0 || $core_unknown ) && ! self::cross_ok( $this->cross ) ) {
-				yield ucfirst( self::cross_text( $this->cross ) ) . '.';
-			}
+		foreach ( $this->verdict_lines( $doc, $report ) as $line ) {
+			yield $line;
 		}
-		foreach ( $this->ignored as $entry ) {
-			yield sprintf( 'Ignored %s in nginx-helper\'s bundled Predis (admin/predis.php), which isn\'t loaded because the redis extension is installed.', self::count_of( $entry['count'], 'finding' ) );
+		foreach ( $this->note_lines() as $line ) {
+			yield $line;
 		}
 		yield '';
 
@@ -4925,16 +3871,19 @@ SH;
 			yield '';
 		}
 
-		if ( $report['not_checked'] ) {
+		if ( $report['not_checked'] || $this->ee_entries ) {
 			yield 'Not checked:';
 			foreach ( $report['not_checked'] as $entry ) {
 				yield '  ' . self::place( $entry ) . ': ' . self::clean( $entry['file'] ) . ' (' . self::clean( $entry['reason'] ) . ')';
 			}
-			if ( null !== $this->wp_version ) {
+			foreach ( $this->ee_entries as list( $file, $why ) ) {
+				yield '  ' . self::clean( $file ) . ' (' . self::clean( $why ) . ')';
+			}
+			if ( null !== $this->wordpress ) {
 				yield '  WordPress core files (only its version is checked)';
 			}
 			yield '';
-		} elseif ( null !== $this->wp_version ) {
+		} elseif ( null !== $this->wordpress ) {
 			yield 'Not checked: WordPress core files (only its version is checked).';
 			yield '';
 		}
@@ -4946,8 +3895,99 @@ SH;
 
 		$tool = isset( $doc['tool']['phpcompatibility'] ) && is_string( $doc['tool']['phpcompatibility'] ) ? ' ' . self::clean( $doc['tool']['phpcompatibility'] ) : '';
 		// Core's files are never scanned; its version is compared with the PHP versions WordPress says it supports.
-		$scope = $this->wp_layout ? ' WordPress core is checked only by its version, against the PHP versions WordPress lists as supported.' : '';
+		$scope = null !== $this->wordpress ? ' WordPress core is checked only by its version, against the PHP versions WordPress lists as supported.' : '';
 		yield "This is static analysis with PHPCompatibility$tool.$scope Its coverage isn't complete and it can't see breakage that only shows at runtime.";
+	}
+
+	/**
+	 * The verdict line, and WordPress's sentence when its core decides or adds to it.
+	 *
+	 * @param array $doc    Summary.
+	 * @param array $report Decoded report.
+	 *
+	 * @return string[]
+	 */
+	protected function verdict_lines( array $doc, array $report ) {
+		$site   = $this->site;
+		$target = $this->target;
+		$tail   = sprintf( '%s. %s checked.', self::count_of( $doc['warnings'], 'warning' ), self::count_of( $doc['files_checked'], 'file' ) );
+		$core   = $this->core_support();
+		$why    = null === $core || null === $core['why'] ? [] : [ ucfirst( $core['why'] ) . '.' ];
+		if ( false === $doc['safe_to_upgrade'] && 0 === $doc['errors'] ) {
+			return [ sprintf( 'Not safe to upgrade %s to PHP %s: %s. %s', $site, $target, $core['why'], $tail ) ];
+		}
+		if ( false === $doc['safe_to_upgrade'] ) {
+			$errors = sprintf( '%s in %s', self::count_of( $doc['errors'], 'error' ), self::count_of( $doc['components_with_errors'], 'component' ) );
+			return array_merge( [ "Not safe to upgrade $site to PHP $target: $errors. $tail" ], $why );
+		}
+		if ( true === $doc['safe_to_upgrade'] ) {
+			// Only what was checked: never "safe" for the whole site.
+			$found = 0 === $doc['warnings'] ? 'problems' : 'errors';
+			$what  = null !== $this->wordpress ? 'all PHP except WordPress core' : 'all PHP';
+			$app   = self::clean( rtrim( $this->app_path, '/' ) );
+			$files = self::count_of( $doc['files_checked'], 'file' );
+			$line  = "No PHP $target $found found in the $files checked in $site ($what in $app).";
+			if ( null !== $core ) {
+				$branch = $this->wordpress['branch'];
+				$line  .= ' ' . ( $why ? $why[0] : "WordPress $branch supports PHP $target, by WordPress's own list." );
+			}
+			$old = $doc['checked']['excluded_old_releases'];
+			if ( $old ) {
+				$more  = $doc['checked']['excluded_old_releases_more'];
+				$line .= " Old releases nginx doesn't serve aren't checked: " . implode( ', ', $old ) . ( $more ? ", and $more more" : '' ) . '.';
+			}
+			return [ $line . ( $doc['warnings'] > 0 ? ' ' . self::count_of( $doc['warnings'], 'warning' ) . '.' : '' ) ];
+		}
+		if ( 0 === $doc['files_not_checked'] ) {
+			return [ sprintf( 'Can\'t confirm %s is safe for PHP %s: %s. %s', $site, $target, $core['why'], $tail ) ];
+		}
+		// An entry can be a whole directory (a nested install, a mount): count entries.
+		$dirs  = (bool) preg_grep( '#/$#', array_column( $report['not_checked'], 'file' ) ) || (bool) $this->ee_entries;
+		$noun  = $dirs ? 'files or directories' : 'files';
+		if ( 1 === $doc['files_not_checked'] ) {
+			$noun = $dirs ? 'file or directory' : 'file';
+		}
+		$line = "Can't confirm $site is safe for PHP $target: {$doc['files_not_checked']} $noun couldn't be checked. $tail";
+
+		return array_merge( [ $line ], $why );
+	}
+
+	/**
+	 * What the scan left out or ignored, and why; none of it changes the verdict line above.
+	 *
+	 * @return string[]
+	 */
+	protected function note_lines() {
+		$lines = [];
+		if ( $this->other_installs ) {
+			$installs = array_map(
+				function ( $install ) {
+					return $this->host_name( $install['dir'] ) . ' (' . self::clean( $install['version'] ) . ')';
+				},
+				$this->other_installs
+			);
+			$lines[]  = 'Other WordPress installs judged by version: ' . implode( ', ', $installs ) . '.';
+		}
+		if ( $this->old_releases_served ) {
+			$lines[] = 'Old releases nginx serves were scanned; recreate the site with --public-dir=current to leave them out.';
+		}
+		if ( $this->predis_ignored ) {
+			$findings = self::count_of( array_sum( $this->predis_ignored ), 'finding' );
+			$lines[]  = "Ignored $findings in nginx-helper's bundled Predis (admin/predis.php): "
+				. "the redis extension is loaded, so nginx-helper doesn't load it.";
+		}
+		if ( null !== $this->predis_counts ) {
+			$lines[] = "nginx-helper's bundled Predis error counts: " . $this->predis_counts . '.';
+		}
+		if ( $this->phars ) {
+			$count   = self::count_of( count( $this->phars ), 'phar archive' );
+			$lines[] = "$count not checked; no scanned code names a phar: " . implode( ', ', $this->phars ) . '.';
+		}
+		if ( null !== $this->phar_named_by ) {
+			$lines[] = 'Phar archives count as not checked: ' . $this->host_name( $this->phar_named_by ) . ' names a phar.';
+		}
+
+		return $lines;
 	}
 
 	/**
@@ -4972,13 +4012,9 @@ SH;
 	 * @return string
 	 */
 	protected function no_code_text() {
-		$text = "No PHP code found to check in {$this->site}.";
-		$dir  = self::clean( $this->looked_in );
-		if ( ! $this->wp_layout ) {
-			return "$text Looked for PHP files in $dir.";
-		}
+		$app = self::clean( rtrim( $this->app_path, '/' ) );
 
-		return "$text Looked in $dir: its PHP code except WordPress core, uploads, caches and other skipped directories. The check follows the directory nginx serves (root in {$this->nginx_conf}), its current/ and wp-cli.yml's path:.";
+		return "No PHP code found to check in {$this->site}. Looked for PHP in $app, except WordPress core and old releases nginx doesn't serve.";
 	}
 
 	/**
@@ -4991,7 +4027,9 @@ SH;
 		$target = $this->target;
 		switch ( $doc['status'] ) {
 			case 'busy':
-				return "An estimate for $site is already running.\n";
+				return "A check or an estimate of $site is already running.\n";
+			case 'cancelled':
+				return "The estimate for $site was cancelled.\n";
 			case 'no_code_found':
 				return $this->no_code_text() . "\n";
 			case 'tool_error':
@@ -5106,7 +4144,7 @@ SH;
 			$text = preg_replace( '/[\x80-\xFF]/', '?', $text );
 		}
 
-		return preg_replace( '/[\x00-\x1F\x7F' . self::UNSAFE_CHARS . ']/u', '?', $text );
+		return preg_replace( '/[' . self::CONTROL_CHARS . self::UNSAFE_CHARS . ']/u', '?', $text );
 	}
 
 	/**
@@ -5234,138 +4272,65 @@ SH;
 	}
 
 	/**
-	 * For `ee site delete`: stop a running check of the site, then remove everything php-compat keeps for it.
+	 * For `ee site delete`: stop a running check or estimate of the site and keep the site lock until the delete ends.
 	 *
 	 * @param object        $site_data Site record.
 	 * @param callable|null $dispatch  Signal dispatcher, as for run().
 	 *
-	 * @return string|null Why the check couldn't be stopped, or null.
+	 * @return string|null Why the delete can't go on now (a restore runs), or null.
 	 */
 	public function stop_for_delete( $site_data, $dispatch = null ) {
 		$this->site     = $site_data->site_url;
 		$this->dispatch = $dispatch;
-		$parent         = rtrim( $this->temp_base(), '/' ) . '/' . self::TEMP_DIR;
-		$name           = 'ee-php-compat-' . $this->site;
-		// Never checked on this host: no check runs without the temporary directory, and docker isn't asked.
-		if ( ! file_exists( $parent ) && ! is_link( $parent ) ) {
-			return $this->hold_for_delete( $site_data );
+		$site_dir       = $site_data->site_fs_path;
+		if ( $this->restore_running( $site_dir ) ) {
+			return 'a restore of the site is running';
 		}
-		$usable = $this->temp_parent();
-		if ( null === $usable || null === $this->cancel_path( $usable ) ) {
-			// No check can run with these directories (a link, another owner): only a container can be left, and is stopped by name.
-			EE::warning( "Leaving $parent as it is: not a directory of this user with mode 0700." );
-			if ( false !== $this->container_status( $name ) && ! $this->container_gone( $name ) ) {
-				return "could not remove the container $name";
-			}
-			return $this->hold_for_delete( $site_data );
+		$parent = rtrim( $this->temp_base(), '/' ) . '/' . self::TEMP_DIR;
+		// Never checked on this host: no check runs without the temporary directory, so docker isn't asked.
+		$checked = file_exists( $parent ) || is_link( $parent );
+		$marker  = $checked && null !== $this->temp_parent() ? $this->cancel_path( $parent ) : null;
+		if ( null !== $marker ) {
+			@touch( $marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- the container is removed anyway.
+			$this->own_request = [ $marker, $site_dir, null ];
 		}
-		$kept = null;
-		try {
-			$result = $this->run_cancel( $site_data );
-			if ( 'tool_error' !== $result['doc']['status'] ) {
-				// Kept until this process ends, so no new check of the site starts while it is deleted.
-				$kept       = $this->lock;
-				$this->lock = null;
-			}
-		} finally {
-			$this->cleanup();
+		list( $stopped, $locked ) = $this->stop_site_check( $site_dir, $checked );
+		// The scanner reads the code read-only, so a delete under it harms nothing.
+		if ( is_string( $stopped ) ) {
+			EE::warning( "Could not stop the php-compat check of {$this->site} ($stopped); the delete goes on." );
+		} elseif ( $stopped ) {
+			EE::warning( "Stopped the running php-compat check of {$this->site}; the delete goes on." );
 		}
-		if ( 'tool_error' === $result['doc']['status'] ) {
-			// Once its container is gone the check reads nothing more: a process that doesn't let go of the lock doesn't stop the delete.
-			if ( $this->restore_running( $site_data->site_fs_path ) || false !== $this->container_status( $name ) && ! $this->container_gone( $name ) ) {
-				return $result['doc']['detail'];
-			}
-			EE::warning( "The php-compat check of {$this->site} didn't stop cleanly ({$result['doc']['detail']}); its container is gone, so the delete goes on." );
-		}
-		$this->delete_lock = $kept;
-		$parent            = $this->temp_parent();
-		if ( null !== $parent && ! $this->wait_for_estimate( $parent ) ) {
-			// An estimate only reads the site: stop its container and go on, never refuse the delete.
-			$ps = $this->docker( [ 'docker', 'ps', '-aq', '--no-trunc', '--filter', 'label=ee-php-compat-estimate-site=' . $this->site ], 60 );
-			foreach ( 0 === $ps['code'] ? preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) : [] as $id ) {
-				$this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
-			}
-			EE::warning( "Stopped the php-compat estimate of {$this->site}; the delete goes on." );
-		}
-		if ( null !== $parent ) {
-			$files = [ "$parent/.cancel/{$this->site}", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
-			// Names site-command v3.11.0 used.
-			array_push( $files, "$parent/.cancel-{$this->site}", "$parent/.cancel-{$this->site}.lock", "$parent/.estimate-{$this->site}.lock" );
-			foreach ( $files as $file ) {
-				@unlink( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
-			}
-			if ( is_dir( "$parent/{$this->site}" ) && ! is_link( "$parent/{$this->site}" ) ) {
-				$this->remove_tree( "$parent/{$this->site}" );
-			}
-		}
-
-		return null;
-	}
-
-	/**
-	 * Takes the site lock for the rest of a delete, so no check starts meanwhile. Refused only while a restore runs; a lock
-	 * another php-compat process keeps past CANCEL_WAIT gives a warning, not a refusal.
-	 *
-	 * @param object $site_data Site record.
-	 *
-	 * @return string|null Why the delete can't go on, or null.
-	 */
-	protected function hold_for_delete( $site_data ) {
-		if ( ! $this->lock_site( $site_data->site_fs_path ) ) {
-			if ( $this->restore_running( $site_data->site_fs_path ) ) {
+		if ( ! $locked ) {
+			if ( $this->restore_running( $site_dir ) ) {
 				return 'a restore of the site is running';
 			}
-			if ( ! $this->wait_for_site_lock( $site_data->site_fs_path, $this->cancel_wait() ) ) {
-				EE::warning( "Another php-compat process of {$this->site} still holds the site's lock after " . $this->cancel_wait() . ' s; the delete goes on.' );
-				return null;
-			}
+			EE::warning( "Another php-compat process of {$this->site} still holds the site's lock after " . $this->cancel_wait() . ' s; the delete goes on.' );
 		}
+		// Kept until this process ends, so no new check of the site starts while it is deleted.
 		$this->delete_lock = $this->lock;
 		$this->lock        = null;
+		if ( $checked && null !== $this->temp_parent() ) {
+			$request = "$parent/.cancel/{$this->site}";
+			$files   = [ $request, "$request.taken", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
+			// Names site-command v3.11.0 used.
+			array_push( $files, "$parent/.cancel-{$this->site}", "$parent/.cancel-{$this->site}.lock", "$parent/.estimate-{$this->site}.lock" );
+			self::with_request_lock(
+				$request,
+				function () use ( $files ) {
+					foreach ( $files as $file ) {
+						@unlink( $file ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- usually missing.
+					}
+				}
+			);
+			$this->own_request = null;
+			// /out is the scanner's until it is gone, and the lock holder's while it runs.
+			if ( $locked && ! is_string( $stopped ) ) {
+				$this->remove_site_temp( $parent );
+			}
+		}
 
 		return null;
-	}
-
-	/**
-	 * Wait for a running estimate of the site to end (it holds its lock file), so its file isn't removed under it.
-	 *
-	 * @param string $parent temp_parent().
-	 *
-	 * @return bool Whether none runs now.
-	 */
-	protected function wait_for_estimate( $parent ) {
-		$handle = @fopen( "$parent/.estimate-lock/{$this->site}", 're' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- missing: none ran.
-		if ( false === $handle ) {
-			return true;
-		}
-		$until  = microtime( true ) + $this->estimate_wait();
-		$logged = false;
-		while ( ! flock( $handle, LOCK_EX | LOCK_NB, $would_block ) ) {
-			if ( $would_block && ! $logged ) {
-				EE::log( "Waiting for the running php-compat estimate of {$this->site} to finish." );
-				$logged = true;
-			}
-			if ( ! $would_block || microtime( true ) >= $until ) {
-				fclose( $handle );
-
-				return ! $would_block;
-			}
-			usleep( 100000 );
-			if ( function_exists( 'pcntl_signal_dispatch' ) ) {
-				null === $this->dispatch ? pcntl_signal_dispatch() : call_user_func( $this->dispatch );
-			}
-		}
-		// Unlinked by the caller while still locked, so a new estimate gets a new file.
-		$this->estimate_lock = $handle;
-
-		return true;
-	}
-
-	/**
-	 * @return int Seconds `ee site delete` waits for a running estimate to end on its own before it stops it.
-	 */
-	protected function estimate_wait() {
-		return 10;
 	}
 
 	/**
@@ -5404,21 +4369,23 @@ SH;
 			@unlink( $this->output_tmp ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
 			$this->output_tmp = null;
 		}
-		// Still holding the lock: a --cancel that came during cleanup gets the same answer as this scan prints. An ok result
-		// stands; its request is then left for --cancel to read as not_running.
+		// A --cancel or delete that ended early: with no check left to take its request, the next check would read it.
+		if ( null !== $this->own_request ) {
+			list( $marker, $site_dir, $token ) = $this->own_request;
+			$this->own_request                 = null;
+			if ( null !== $this->lock || $this->lock_site( $site_dir ) ) {
+				self::drop_token( $marker, $token );
+			}
+		}
+		// Still holding the lock, so a waiting --cancel gets the answer this run prints; an ok result stands and leaves the request.
 		if ( null !== $this->result_status && ! in_array( $this->result_status, [ 'ok', 'cancelled' ], true ) && $this->cancel_requested() ) {
-			@unlink( $this->cancel_marker ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
-			$this->cancel_marker = null;
-			$this->late_cancel   = true;
+			$this->take_request();
+			$this->late_cancel = true;
 		}
 		if ( null !== $this->lock ) {
 			flock( $this->lock, LOCK_UN );
 			fclose( $this->lock );
 			$this->lock = null;
-		}
-		if ( null !== $this->cancel_guard ) {
-			fclose( $this->cancel_guard );
-			$this->cancel_guard = null;
 		}
 		if ( null !== $this->image_lock ) {
 			fclose( $this->image_lock );
