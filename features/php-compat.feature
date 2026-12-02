@@ -371,7 +371,7 @@ Feature: Check the PHP compatibility of a site's code
     And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (custom/deny.conf line 2), so the site record's /var/www/htdocs is taken as the directory nginx serves."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (custom/deny.conf line 2), so every release is checked."
     # An include outside EE's own set counts too.
     When I run 'rm {SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf && sed -i "1i include /usr/local/openresty/nginx/conf/extra/*.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
     Then the command should succeed

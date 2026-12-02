@@ -1731,7 +1731,9 @@ class Site_PHP_Compat {
 				$line
 			);
 			if ( ! $ok ) {
-				$where = $where ?? ( $line ? "$rel line $line" : $rel );
+				// An include after where the read stopped may route PHP into any release.
+				$releases = true;
+				$where    = $where ?? ( $line ? "$rel line $line" : $rel );
 			}
 		}
 
