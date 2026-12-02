@@ -1575,7 +1575,7 @@ class Site_PHP_Compat {
 	 *
 	 * @param object $site_data Site record.
 	 *
-	 * @return array [ scan path hint (main.conf's first root, or the record's public directory), whether nginx was read for sure ]
+	 * @return array [ scan path hint (the first root read, or the record's public directory), whether nginx was read for sure ]
 	 */
 	protected function read_nginx_roots( $site_data ) {
 		$this->fastcgi = [];
@@ -1614,7 +1614,7 @@ class Site_PHP_Compat {
 		}
 		$how   = $sure ? 'read for sure' : "not sure ($where)";
 		$found = self::names( $read ) . '; roots under /var/www: ' . self::names( array_keys( $roots ) );
-		EE::debug( "php-compat: nginx files read: $found; $how; COMPAT_SERVED '{$this->served}'." );
+		EE::debug( "php-compat: nginx files read: $found; $how; COMPAT_SERVED '" . self::clean( $this->served ) . "'." );
 		$unsure = "Couldn't read config/nginx/ of {$this->site} for sure ($where)";
 		if ( $none && $sure ) {
 			EE::warning( "The nginx or PHP config of {$this->site} has a path that can lead into another release, so every release is checked." );
@@ -1634,7 +1634,7 @@ class Site_PHP_Compat {
 	 *
 	 * @param string $dir The site's config/nginx/.
 	 *
-	 * @return array [ roots under /var/www => where first, [ PHP script path, where ], main.conf's first root, whether a
+	 * @return array [ roots under /var/www => where first, [ PHP script path, where ], the first root read, whether a
 	 *               path names a releases/ folder or an include a file from elsewhere, [ path, live_prefix() ], files read,
 	 *               where the read first stopped being sure or null ]
 	 */
@@ -1644,15 +1644,17 @@ class Site_PHP_Compat {
 		$first    = null;
 		$paths    = [];
 		$read     = [];
-		$where    = null;
 		$base     = (string) realpath( $dir );
 		$mounts   = $this->nginx_mounts( $dir );
-		$main     = realpath( "$dir/conf.d/main.conf" );
 		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
-		$name     = is_file( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
-		$entry    = is_file( "$dir/$name" ) ? self::included( $name, $dir, $mounts ) : [];
-		$releases = null === $entry;
-		$todo     = array_map( 'realpath', (array) $entry );
+		$name = file_exists( "$dir/nginx.conf" ) || is_link( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
+		$todo = [];
+		$why  = null;
+		if ( file_exists( "$dir/$name" ) || is_link( "$dir/$name" ) ) {
+			list( $todo, $why ) = self::included( $name, $dir, $base, $mounts );
+		}
+		$releases = null !== $why;
+		$where    = null === $why ? null : "$name: $why";
 		while ( $todo ) {
 			$file = array_shift( $todo );
 			if ( false === $file || isset( $read[ $file ] ) ) {
@@ -1667,26 +1669,19 @@ class Site_PHP_Compat {
 			$ok = self::nginx_file(
 				$file,
 				function ( $name, array $args, $plain, $line ) use (
-					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $file, $rel, $main, $dir, $base, $mounts
+					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $rel, $dir, $base, $mounts
 				) {
 					$at = "$rel line $line";
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					$found = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $mounts ) : [];
-					if ( null === $found ) {
-						// A file outside config/nginx/ isn't read here, and may route PHP into any release.
+					list( $found, $why ) = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $base, $mounts ) : [ [], null ];
+					$todo                = array_merge( $todo, $found );
+					if ( null !== $why ) {
+						// nginx may load a file this read doesn't see, which may route PHP into any release.
 						$releases = true;
-						EE::debug( "php-compat: $at includes " . self::clean( $args[0] ) . ', which can be a file outside config/nginx/: not read.' );
-					}
-					foreach ( (array) $found as $included ) {
-						$real = realpath( $included );
-						// A link out of config/nginx/ leads to the nginx container's file, not this host's.
-						if ( false === $real || 0 !== strpos( $real, "$base/" ) ) {
-							$where = $where ?? $at;
-						} else {
-							$todo[] = $real;
-						}
+						$where    = $where ?? "$at: $why";
+						EE::debug( "php-compat: $at includes " . self::clean( $args[0] ) . ": $why." );
 					}
 					$path = self::path_of( $name, $args );
 					if ( null !== $path ) {
@@ -1722,7 +1717,7 @@ class Site_PHP_Compat {
 						$where = $where ?? $at;
 					} elseif ( $in_www ) {
 						$roots[ $path ] = $roots[ $path ] ?? $at;
-						$first          = $main === $file && null === $first ? $path : $first;
+						$first          = $first ?? $path;
 					}
 				},
 				$line
@@ -1847,32 +1842,61 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string   $file   An nginx include's argument.
-	 * @param string   $dir    The site's config/nginx/.
-	 * @param string[] $mounts nginx_mounts( $dir ).
+	 * @param string        $file   An nginx include's argument.
+	 * @param string        $dir    The site's config/nginx/.
+	 * @param string        $base   Its real path.
+	 * @param string[]|null $mounts nginx_mounts( $dir ).
 	 *
-	 * @return string[]|null Host paths of the files it loads from config/nginx/, in nginx's order; null when it can name a file from elsewhere.
+	 * @return array [ real paths of the files it matches under config/nginx/, in nginx's order; null, or why nginx may load a
+	 *               file this read doesn't see ]
 	 */
-	protected static function included( $file, $dir, array $mounts ) {
+	protected static function included( $file, $dir, $base, $mounts ) {
+		// nginx ends the path at a NUL; PHP's file functions refuse it.
+		if ( false !== strpos( $file, "\0" ) ) {
+			return [ [], 'a NUL byte in the path' ];
+		}
 		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
 		$path = preg_replace( '#/\.(?=/|$)#', '', self::container_path( $path ) );
-		if ( preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
-			return null;
+		if ( 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
+			return [ [], 'a file outside config/nginx/' ];
 		}
-		$literal = preg_replace( '/[*?[].*/s', '', $path );
-		foreach ( $mounts as $dst ) {
+		$why  = null === $mounts ? "the nginx container's mounts are unknown" : null;
+		$glob = false !== strpbrk( $path, '*?[' );
+		// glob(3) unescapes a backslash, so the literal part ends there too.
+		$literal = $glob ? preg_replace( '/[*?[\\\\].*/s', '', $path ) : $path;
+		foreach ( (array) $mounts as $dst ) {
 			if ( 0 === strpos( "$dst/", $literal ) || 0 === strpos( $literal, "$dst/" ) ) {
-				return null;
+				$why = 'a mount of the nginx container over it';
 			}
 		}
 		$host = $dir . substr( $path, strlen( self::NGINX_CONF ) );
-		if ( $literal !== $path ) {
-			// glob(3) as nginx calls it: sorted, `*` skips dotfiles, no match loads nothing.
-			return glob( $host ) ?: [];
+		// glob(3) as nginx calls it: sorted, `*` skips dotfiles, no match loads nothing.
+		$matches = $glob ? glob( $host ) : [ $host ];
+		// The glob's directory, or the nearest one that exists: a link there resolves in the nginx container.
+		$parent = $glob ? $dir . substr( dirname( "{$literal}x" ), strlen( self::NGINX_CONF ) ) : $base;
+		while ( ! file_exists( $parent ) && ! is_link( $parent ) ) {
+			$parent = dirname( $parent );
+		}
+		$parent = realpath( $parent );
+		if ( false === $matches || ( $base !== $parent && 0 !== strpos( "$parent/", "$base/" ) ) ) {
+			$why = 'a link out of config/nginx/';
+		}
+		if ( ! $glob && ! file_exists( $host ) && ! is_link( $host ) ) {
+			// nginx -t fails on it unless a mount brings it in.
+			return [ [], $why ?? 'a missing file' ];
+		}
+		$files = [];
+		foreach ( (array) $matches as $match ) {
+			$real = realpath( $match );
+			// The link resolves in the nginx container, to a file this host doesn't have.
+			if ( false === $real || 0 !== strpos( $real, "$base/" ) ) {
+				$why = 'a link out of config/nginx/';
+			} else {
+				$files[] = $real;
+			}
 		}
 
-		// A missing plain include fails `nginx -t` unless a mount brings it in.
-		return file_exists( $host ) || is_link( $host ) ? [ $host ] : null;
+		return [ $files, $why ];
 	}
 
 	/**
@@ -1880,7 +1904,8 @@ class Site_PHP_Compat {
 	 *
 	 * @param string $dir The site's config/nginx/.
 	 *
-	 * @return string[] Destinations of the nginx container's mounts, except where one brings in the same place in $dir.
+	 * @return string[]|null Destinations of the nginx container's mounts, except where one brings in the same place in $dir;
+	 *                       null when they are unknown.
 	 */
 	protected function nginx_mounts( $dir ) {
 		$site    = 'label=io.easyengine.site=' . $this->site;
@@ -1893,7 +1918,7 @@ class Site_PHP_Compat {
 		}
 		if ( 0 !== $ps['code'] || count( $lists ) !== count( $ids ) || in_array( null, $lists, true ) ) {
 			// Unknown mounts may hold any file nginx includes.
-			return [ self::NGINX_CONF ];
+			return null;
 		}
 		$dsts = [];
 		foreach ( $lists as $mounts ) {
