@@ -288,7 +288,7 @@ class Site_PHP_Compat {
 	/** @var bool Set during cleanup(), so a second signal can't interrupt it. */
 	protected $cleaning = false;
 
-	/** @var bool Whether a person reads this check: table format, not --estimate or --cancel. */
+	/** @var bool Whether a person reads the output (table format): they see the steps of a long run. */
 	protected $announce = false;
 
 	/** @var float|null When the scan container started, while a terminal shows its progress line. */
@@ -375,7 +375,8 @@ class Site_PHP_Compat {
 		} else {
 			EE::debug( sprintf( 'php-compat: site %s, PHP %s, %s', $this->site, $this->target, $this->estimate ? 'estimate' : "scan, timeout $timeout s" ) );
 		}
-		$started = microtime( true );
+		$started        = microtime( true );
+		$this->announce = 'table' === $format;
 
 		try {
 			if ( $this->cancel ) {
@@ -383,8 +384,7 @@ class Site_PHP_Compat {
 			} elseif ( $this->estimate ) {
 				$result = $this->run_estimate( $site_data );
 			} else {
-				$this->announce = 'table' === $format;
-				$result         = $this->run_scan( $site_data, (int) $timeout, $output );
+				$result = $this->run_scan( $site_data, (int) $timeout, $output );
 			}
 			$this->result_status = $result['doc']['status'];
 		} finally {
@@ -2740,7 +2740,7 @@ class Site_PHP_Compat {
 		$timeout  = null === $contract ? self::PULL_TIMEOUT : self::REPULL_TIMEOUT;
 		EE::debug( "Pulling $image." );
 		if ( $this->announce ) {
-			self::say( 'Getting the ' . self::IMAGE . ' image. This is needed once per EasyEngine version and can take a few minutes.' );
+			self::say( 'Getting the ' . self::IMAGE . ' image. This can take a few minutes.' );
 		}
 		$pull = $this->docker( [ 'docker', 'pull', '--quiet', $image ], $timeout, true );
 		if ( 0 !== $pull['code'] || $pull['timed_out'] ) {
