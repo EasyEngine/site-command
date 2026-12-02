@@ -635,10 +635,11 @@ Feature: Check the PHP compatibility of a site's code
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
     And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
-    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null'
+    # cat -v keeps the escape sequences, which the STDOUT steps strip.
+    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null | cat -v'
     Then the command should succeed
-    And STDOUT should match "/\rChecking: \d+s elapsed of about \d+ (seconds?|minutes?) \(\d+ to \d+\)\x1b\[K/"
-    And STDOUT should match "/\x1b\[K\r\x1b\[K\r?\n(No PHP 8\.4|Can't confirm|Not safe) /"
+    And STDOUT should match "/\^MChecking: \d+s elapsed of about \d+ (seconds?|minutes?) \(\d+ to \d+\)\^\[\[K/"
+    And STDOUT should match "/\^\[\[K\^M\^\[\[K(\^M)?\n(No PHP 8\.4|Can't confirm|Not safe) /"
 
   Scenario: No temporary directory or container is left behind, also when the check times out
     Given the compat-scanner image is available
