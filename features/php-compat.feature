@@ -350,7 +350,7 @@ Feature: Check the PHP compatibility of a site's code
     # Beside the config on a real server: a script, a git checkout, old copies with another root. nginx loads none of them.
     And I write "#!/bin/sh\nfor ip in $(curl -s https://example.com/ips); do echo deny $ip; done > custom/deny.conf\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/ip.sh"
     And I write "ref: refs/heads/main\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/.git/HEAD"
-    And I write "server {\n\troot /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf.prev"
+    And I write "server {\n    root /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf.prev"
     And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/user.conf.bak"
     And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/.old.conf"
     # A big geo map that main.conf does include.
@@ -375,7 +375,7 @@ Feature: Check the PHP compatibility of a site's code
     # An include outside EE's own set counts too.
     When I run 'rm {SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf && sed -i "1i include /usr/local/openresty/nginx/conf/extra/*.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
     Then the command should succeed
-    When I write "server {\n\tlisten 8080;\n\troot /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/extra/old.conf"
+    When I write "server {\n    listen 8080;\n    root /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/extra/old.conf"
     And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
