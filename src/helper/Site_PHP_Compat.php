@@ -143,6 +143,9 @@ class Site_PHP_Compat {
 	/** The nginx container's conf directory, where config/nginx/ is mounted and a relative include resolves. */
 	const NGINX_CONF = '/usr/local/openresty/nginx/conf';
 
+	/** Files of the nginx image's conf directory, which EE's macOS layout doesn't have on the host: no root, pool or PHP_VALUE. */
+	const NGINX_IMAGE_FILES = [ 'fastcgi_params', 'fastcgi.conf', 'mime.types', 'scgi_params', 'uwsgi_params' ];
+
 	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
 	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
 
@@ -1650,8 +1653,13 @@ class Site_PHP_Compat {
 		$name = file_exists( "$dir/nginx.conf" ) || is_link( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
 		$todo = [];
 		$why  = null;
+		$image = 'nginx.conf' === $name ? [] : self::NGINX_IMAGE_FILES;
 		if ( file_exists( "$dir/$name" ) || is_link( "$dir/$name" ) ) {
 			list( $todo, $why ) = self::included( $name, $dir, $base, $mounts );
+		}
+		if ( null !== $why && ! $todo ) {
+			// Read main.conf anyway, so its PHP_VALUE still counts.
+			$todo = self::included( 'conf.d/main.conf', $dir, $base, $mounts )[0];
 		}
 		$releases = null !== $why;
 		$where    = null === $why ? null : "$name: $why";
@@ -1669,13 +1677,13 @@ class Site_PHP_Compat {
 			$ok = self::nginx_file(
 				$file,
 				function ( $name, array $args, $plain, $line ) use (
-					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $rel, $dir, $base, $mounts
+					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $rel, $dir, $base, $mounts, $image
 				) {
 					$at = "$rel line $line";
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					list( $found, $why ) = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $base, $mounts ) : [ [], null ];
+					list( $found, $why ) = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $base, $mounts, $image ) : [ [], null ];
 					$todo                = array_merge( $todo, $found );
 					if ( null !== $why ) {
 						// nginx may load a file this read doesn't see, which may route PHP into any release.
@@ -1846,11 +1854,12 @@ class Site_PHP_Compat {
 	 * @param string        $dir    The site's config/nginx/.
 	 * @param string        $base   Its real path.
 	 * @param string[]|null $mounts nginx_mounts( $dir ).
+	 * @param string[]      $image  Files that may be missing here because nginx reads the image's own.
 	 *
 	 * @return array [ real paths of the files it matches under config/nginx/, in nginx's order; null, or why nginx may load a
 	 *               file this read doesn't see ]
 	 */
-	protected static function included( $file, $dir, $base, $mounts ) {
+	protected static function included( $file, $dir, $base, $mounts, array $image = [] ) {
 		// nginx ends the path at a NUL; PHP's file functions refuse it.
 		if ( false !== strpos( $file, "\0" ) ) {
 			return [ [], 'a NUL byte in the path' ];
@@ -1862,6 +1871,10 @@ class Site_PHP_Compat {
 		}
 		$why  = null === $mounts ? "the nginx container's mounts are unknown" : null;
 		$glob = false !== strpbrk( $path, '*?[' );
+		// The container resolves `..` and a pattern in a directory name through its own links and mounts.
+		if ( preg_match( '#/\.\.(?:/|$)#', $path ) || false !== strpbrk( dirname( $path ), '*?[\\' ) ) {
+			$why = 'a .. or a pattern in a directory name';
+		}
 		// glob(3) unescapes a backslash, so the literal part ends there too.
 		$literal = $glob ? preg_replace( '/[*?[\\\\].*/s', '', $path ) : $path;
 		foreach ( (array) $mounts as $dst ) {
@@ -1882,8 +1895,9 @@ class Site_PHP_Compat {
 			$why = 'a link out of config/nginx/';
 		}
 		if ( ! $glob && ! file_exists( $host ) && ! is_link( $host ) ) {
-			// nginx -t fails on it unless a mount brings it in.
-			return [ [], $why ?? 'a missing file' ];
+			$stock = null === $why && in_array( substr( $path, strlen( self::NGINX_CONF ) + 1 ), $image, true );
+			// Else nginx -t fails on it unless a mount brings it in.
+			return [ [], $stock ? null : $why ?? 'a missing file' ];
 		}
 		$files = [];
 		foreach ( (array) $matches as $match ) {
