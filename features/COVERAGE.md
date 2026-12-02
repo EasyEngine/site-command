@@ -1,12 +1,12 @@
 # site-command Behat coverage
 
-Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 19 features, 203 scenarios (243 with outlines expanded): main lane 217, `@wp` 15, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
+Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 19 features, 205 scenarios (245 with outlines expanded): main lane 219, `@wp` 15, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
 
 ## Tags
 
 | Tag | Scenarios | Meaning |
 |---|---|---|
-| (none of the tags below) | 190 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
+| (none of the tags below) | 192 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
 | `@known-bug` | 0 | Scenarios that expose open bugs are kept outside this suite and come back with their fixes. The CI lanes still exclude the tag. |
 | `@destructive` | 12 | Restarts the GLOBAL nginx-proxy (proxy cache) or runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists). Every scenario leaves the proxy running. |
 | `@remote` | 10 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
@@ -241,6 +241,8 @@ Every scan scenario needs core's `img-versions.json` to pin `easyengine/compat-s
 | `busy` while a scan of the same site runs (json and table) | covered | compat: A second check while one of the same site runs reports busy |
 | `--estimate` while a check of the same site runs: `busy` with `estimate: true` | covered | compat: An estimate while a check of the same site runs is busy, and --cancel stops that check |
 | Table check whose estimate fails: one line, then the check runs | covered | compat: A table check whose estimate fails says so and checks anyway |
+| Table check whose estimate times out: its container is removed before the check starts | covered | compat: A table check whose estimate times out removes the estimate container, then checks |
+| `ee site delete` during the estimate a table check runs first: the check reports `cancelled` | covered | compat: Deleting a site during the estimate a table check runs first stops the check |
 | `--cancel` during the estimate a table check runs first: `cancelled`, no estimate container left | covered | compat: --cancel during the estimate a table check runs first stops the check |
 | On a terminal: the self-updating elapsed-time line, cleared before the result | covered | compat: On a terminal a table check shows the time elapsed, and clears that line before the result |
 | `--timeout`: `tool_error`, exit 0, no temporary directory or container left | covered | compat: No temporary directory or container is left behind... |
@@ -257,7 +259,7 @@ DB and container migrations under `migrations/` (core upgrade flow), the AcmePhp
 
 ## Coverage estimate
 
-Counting the rows above as items: 147 items, 112 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
+Counting the rows above as items: 149 items, 114 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
 
 ## Known bugs left out
 

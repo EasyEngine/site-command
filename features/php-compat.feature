@@ -608,6 +608,43 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-184.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
 
+  # Paused, the estimate never answers: the client gives up after ESTIMATE_TIMEOUT plus the process margin (3 minutes).
+  Scenario: A table check whose estimate times out removes the estimate container, then checks
+    Given the compat-scanner image is available
+    And the site "bh-site-command-184.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-184.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-184.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)" succeeds
+    And I wait up to 300 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-184.test | grep -qx true" succeeds
+    # The check runs alone: the timed-out estimate is gone before it starts.
+    And I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-184.test'
+    Then STDOUT should be empty
+    When I wait up to 900 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should match "/^Estimating how long the check of bh-site-command-184\.test for PHP 8\.4 will take\. [^\n]+\nCouldn't estimate how long it will take \(timed out after 120 s\); checking anyway\.\nChecking bh-site-command-184\.test for PHP 8\.4\. [^\n]+\n\n(No PHP 8\.4|Can't confirm|Not safe) /"
+    And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
+
+  Scenario: Deleting a site during the estimate a table check runs first stops the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-191.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-191.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-191.test)" succeeds
+    And I run 'bin/ee site delete bh-site-command-191.test --yes'
+    Then the command should succeed
+    And the site "bh-site-command-191.test" should not exist
+    When I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-191.test'
+    Then STDOUT should be empty
+    When I wait up to 120 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      Estimating how long the check of bh-site-command-191.test for PHP 8.4 will take. This can take a minute or two.
+      The check of bh-site-command-191.test for PHP 8.4 was cancelled.
+      """
+    And the docker container "ee-php-compat-bh-site-command-191.test" should not exist
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-191.test" should not exist
+
   Scenario: --cancel during the estimate a table check runs first stops the check
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
@@ -635,9 +672,10 @@ Feature: Check the PHP compatibility of a site's code
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
     And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
-    # cat -v keeps the escape sequences, which the STDOUT steps strip.
-    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null | cat -v'
+    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null > {TMP}/tty.out'
     Then the command should succeed
+    # cat -v keeps the escape sequences, which the STDOUT steps strip.
+    When I run 'cat -v {TMP}/tty.out'
     And STDOUT should match "/\^MChecking: \d+s elapsed of about \d+ (seconds?|minutes?) \(\d+ to \d+\)\^\[\[K/"
     And STDOUT should match "/\^\[\[K\^M\^\[\[K(\^M)?\n(No PHP 8\.4|Can't confirm|Not safe) /"
 
