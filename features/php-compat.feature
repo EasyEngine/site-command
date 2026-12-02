@@ -410,17 +410,41 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && rm nginx.conf && mv nginx.conf.real nginx.conf'
     Then the command should succeed
 
-  Scenario: Without nginx.conf (EE's macOS layout) the read starts at main.conf
+  Scenario: Without nginx.conf (EE's macOS layout) the read starts at main.conf, and the image's own files are no doubt
     Given the compat-scanner image is available
     And the site "bh-site-command-200.test" exists, created with "--type=php"
-    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && mv nginx.conf {SITES_DIR}/bh-site-command-200.test/nginx.conf.off'
+    # A macOS host has only main.conf and custom/: nginx reads fastcgi_params from its image.
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && mv nginx.conf {SITES_DIR}/bh-site-command-200.test/nginx.conf.off && mv fastcgi_params {SITES_DIR}/bh-site-command-200.test/fastcgi_params.off'
     And I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
     And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
     Then the command should succeed
     And STDERR should be empty
-    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat: nginx files read: conf.d/main.conf, fastcgi_params, "
-    When I run 'mv {SITES_DIR}/bh-site-command-200.test/nginx.conf.off {SITES_DIR}/bh-site-command-200.test/config/nginx/nginx.conf'
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat: nginx files read: conf.d/main.conf, custom/"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "; read for sure; COMPAT_SERVED '/var/www/htdocs'."
+    When I run 'mv {SITES_DIR}/bh-site-command-200.test/nginx.conf.off {SITES_DIR}/bh-site-command-200.test/config/nginx/nginx.conf && mv {SITES_DIR}/bh-site-command-200.test/fastcgi_params.off {SITES_DIR}/bh-site-command-200.test/config/nginx/fastcgi_params'
     Then the command should succeed
+
+  Scenario: A .. in an include path makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-201.test" exists, created with "--type=php"
+    # nginx resolves it in its container, through links and mounts this host doesn't see.
+    When I run 'sed -i "1i include conf.d/../custom/*.conf;" {SITES_DIR}/bh-site-command-201.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-201.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-201.test for sure (conf.d/main.conf line 1: a .. or a pattern in a directory name), so every release is checked."
+
+  Scenario: A pattern in the directory name of an include makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-202.test" exists, created with "--type=php"
+    # nginx resolves it in its container, through links and mounts this host doesn't see.
+    When I run 'sed -i "1i include cust*/*.conf;" {SITES_DIR}/bh-site-command-202.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-202.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-202.test for sure (conf.d/main.conf line 1: a .. or a pattern in a directory name), so every release is checked."
 
   Scenario: Unknown mounts of the nginx container make the read unsure and check every release
     Given the compat-scanner image is available
