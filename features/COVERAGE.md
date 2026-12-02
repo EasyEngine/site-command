@@ -1,18 +1,18 @@
 # site-command Behat coverage
 
-Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 19 features, 205 scenarios (245 with outlines expanded): main lane 219, `@wp` 15, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
+Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 20 features, 258 scenarios (298 with outlines expanded): main lane 262, `@wp` 25, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
 
 ## Tags
 
 | Tag | Scenarios | Meaning |
 |---|---|---|
-| (none of the tags below) | 192 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
+| (none of the tags below) | 176 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
 | `@known-bug` | 0 | Scenarios that expose open bugs are kept outside this suite and come back with their fixes. The CI lanes still exclude the tag. |
 | `@destructive` | 12 | Restarts the GLOBAL nginx-proxy (proxy cache) or runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists). Every scenario leaves the proxy running. |
 | `@remote` | 10 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
 | `@le` | 11 | Let's Encrypt issuance on `*.ee4-test.rt.gw`. Locally: real LE, at most 4 certificates per full run; names contain `{RUN_ID}`, so repeated runs never hit the duplicate-certificate limit. On CI all 11 run against Pebble (`.github/behat/pebble-setup.sh`: EE's hardcoded LE host is redirected to Pebble, `{LE_ISSUER}` comes from `EE_BEHAT_LE_ISSUER`). The failed-alias rollback and the ACME cleanup on delete are regression checks for EasyEngine/site-command#505. |
 | `@le-real` | 0 | Needs the public LE service itself (rate limits, the real chain); never runs on CI. None so far: every `@le` scenario works on Pebble. |
-| `@wp` | 15 | Needs the `wp` site type (site-type-wp in the core checkout) and `ee` on PATH; slow. |
+| `@wp` | 25 | Needs the `wp` site type (site-type-wp in the core checkout) and `ee` on PATH; slow. |
 
 Default safe run: `--tags='~@le&&~@remote&&~@destructive&&~@wp'`.
 
@@ -232,7 +232,8 @@ Every scan scenario needs core's `img-versions.json` to pin `easyengine/compat-s
 | A user compose file's env and a mount outside /var/www: a verdict, and the mount is searched | covered @wp | compat: A user compose file with env and a mount outside /var/www gets a verdict, and the mount is searched |
 | `short_open_tag` from the site's conf.d and a pool's `php_admin_flag` decides whether short-tag code is checked | covered | compat: short_open_tag from the site's PHP config decides whether short-tag code is checked |
 | A WP_CONTENT_DIR outside the WordPress directory and PHP beside WordPress are scanned | covered @wp | compat: A WP_CONTENT_DIR outside the WordPress directory is scanned, and PHP beside it too |
-| A large geo file in the site's nginx config doesn't stop the check | covered @wp | compat: A large geo file in the site's nginx config doesn't stop the check |
+| Only the files nginx loads from `config/nginx/` (from `nginx.conf` along its includes) decide the served root: a script, a `.git/` dir, `*.prev`/`*.bak` copies and dotfiles beside them are ignored, a large geo file main.conf includes is read; a broken loaded file and a second root in a custom include are named in the warning | covered | compat: Only the files nginx loads from config/nginx/ decide the root it serves |
+| What this check can't resolve as nginx does in its container makes the read unsure and checks every release, with the cause in the warning: a link in a glob include's directory, `nginx.conf` as a dangling or outward link, unknown nginx container mounts (docker inspect fails), a file mounted into a glob's directory (the other files there are still read), a `..` or a pattern in an include's directory name, a mount on a stopped nginx container, a mount over the image's `nginx.conf` in the macOS layout; a site without `config/nginx/` returns at once, unsure (its nginx container still mounts the conf directory); without `nginx.conf` the read starts at main.conf and the image's own `fastcgi_params` missing on the host is no doubt | covered | compat: A link in the directory of a glob include…; A stopped nginx container's mounts still count; A site without config/nginx/ returns at once…; In EE's macOS layout a mount over the image's nginx.conf…; A .. in an include path…; A pattern in the directory name of an include…; nginx.conf as a link…; Without nginx.conf (EE's macOS layout)…; Unknown mounts of the nginx container…; A file mounted into the directory of a glob include… |
 | An old release is left out when nginx serves `current`; an nginx include of a file outside `config/nginx/` checks every release | covered @wp | compat: An nginx include of a file outside config/nginx/ checks every release |
 | `--output`: root-owned 0600, replaces an existing file, same fields as the summary, `report`/`report_bytes` | covered | compat: --output writes a root-owned 0600 report... |
 | `--output` in a directory another user owns | covered | compat: --output may be a directory another user owns |
