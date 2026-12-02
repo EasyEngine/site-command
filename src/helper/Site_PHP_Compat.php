@@ -865,8 +865,9 @@ class Site_PHP_Compat {
 		list( $short_open_tag, $locked ) = $this->short_open_tag();
 		$pools = self::names( array_keys( $this->site_pools() ) ) . ' (nginx passes PHP to: ' . self::names( array_unique( $this->fastcgi ) ) . ')';
 		$tag   = var_export( $short_open_tag, true ) . ( $locked ? ', locked' : '' );
-		$first = self::names( $this->require );
-		EE::debug( "php-compat: FPM pools that may serve the site: $pools; short_open_tag $tag; files PHP loads first: $first." );
+		$first = self::names( $this->require ) . '; include_path entries: ' . count( $this->include_paths );
+		$other = count( array_unique( $this->settings ) );
+		EE::debug( "php-compat: FPM pools that may serve the site: $pools; short_open_tag $tag; files PHP loads first: $first; not followed: $other." );
 		$served = var_export( $this->old_releases_served, true );
 		EE::debug( "php-compat: path sent to the scanner (on a wp site, where WordPress probably is): {$this->scan_path}; old releases served: $served." );
 		if ( $this->settings ) {
@@ -1641,7 +1642,6 @@ class Site_PHP_Compat {
 		$roots    = [];
 		$params   = [];
 		$first    = null;
-		$releases = false;
 		$paths    = [];
 		$read     = [];
 		$where    = null;
@@ -1649,7 +1649,9 @@ class Site_PHP_Compat {
 		$mounts   = $this->nginx_mounts( $dir );
 		$main     = realpath( "$dir/conf.d/main.conf" );
 		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
-		$todo = [ is_file( "$dir/nginx.conf" ) ? realpath( "$dir/nginx.conf" ) : $main ];
+		$entry    = self::included( is_file( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf', $dir, $mounts );
+		$releases = null === $entry;
+		$todo     = array_map( 'realpath', (array) $entry );
 		while ( $todo ) {
 			$file = array_shift( $todo );
 			if ( false === $file || isset( $read[ $file ] ) ) {
