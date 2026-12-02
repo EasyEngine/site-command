@@ -2209,12 +2209,7 @@ abstract class EE_Site_Command {
 		if ( ! empty( $wildcard ) ) {
 			$domains[] = "*.{$site_url}";
 		} elseif ( $www_or_non_www || $is_solver_dns ) {
-			if ( 0 === strpos( $site_url, 'www.' ) ) {
-				$www_or_non_www_site_url = ltrim( $site_url, 'www.' );
-			} else {
-				$www_or_non_www_site_url = 'www.' . $site_url;
-			}
-			$domains[] = $www_or_non_www_site_url;
+			$domains[] = \EE\Site\Utils\get_www_counterpart( $site_url );
 		}
 
 		return $domains;
@@ -2255,13 +2250,7 @@ abstract class EE_Site_Command {
 		fwrite( $handle, $random_string );
 		fclose( $handle );
 
-		if ( 0 === strpos( $site_url, 'www.' ) ) {
-			$site_url = ltrim( $site_url, 'www.' );
-		} else {
-			$site_url = 'www.' . $site_url;
-		}
-
-		$site_url .= '/' . $check_file;
+		$site_url = \EE\Site\Utils\get_www_counterpart( $site_url ) . '/' . $check_file;
 
 		$curl = curl_init();
 		curl_setopt( $curl, CURLOPT_URL, $site_url );

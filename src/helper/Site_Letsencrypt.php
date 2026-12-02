@@ -564,7 +564,8 @@ class Site_Letsencrypt {
 				}
 			} else {
 				if ( ! $this->repository->hasDomainAuthorizationChallenge( $domain ) ) {
-					\EE::error( "Domain: $domain not yet authorized/has not been started of with EasyEngine letsencrypt site creation." );
+					$hint = 'Start a new order with `ee site ssl-renew ' . str_replace( '*.', '', $domains[0] ) . ' --force`.';
+					\EE::error( "Domain: $domain not yet authorized/has not been started of with EasyEngine letsencrypt site creation. $hint" );
 				}
 				$authorizationChallenge = $this->repository->loadDomainAuthorizationChallenge( $domain );
 				if ( ! $solver->supports( $authorizationChallenge ) ) {

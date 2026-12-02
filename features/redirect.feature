@@ -18,6 +18,15 @@ Feature: Site Redirection
     When I wait up to 60 seconds for "http://bh-site-command-121.test/" to return 301
     Then the response header "Location" should be "http://www.bh-site-command-121.test/"
 
+  Scenario: A www site whose next label starts with w redirects the right name
+    Given the hosts file contains an entry for "w.bh-site-command-125.test"
+    And the site "www.w.bh-site-command-125.test" does not exist
+    When I run 'bin/ee site create www.w.bh-site-command-125.test'
+    Then the command should succeed
+    And the file "{PROXY_DIR}/conf.d/www.w.bh-site-command-125.test-redirect.conf" should contain "server_name  w.bh-site-command-125.test;"
+    When I wait up to 60 seconds for "http://w.bh-site-command-125.test/" to return 301
+    Then the response header "Location" should be "http://www.w.bh-site-command-125.test/"
+
   Scenario: No redirect is written when the www name does not resolve here
     Given the site "bh-site-command-122.test" does not exist
     And the hosts file should not contain an entry for "www.bh-site-command-122.test"
