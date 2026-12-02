@@ -481,7 +481,7 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'docker start $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
     Then the command should succeed
 
-  Scenario: A site without config/nginx/ is checked with the record's directory and returns at once
+  Scenario: A site without config/nginx/ returns at once, unsure and checking every release
     Given the compat-scanner image is available
     And the site "bh-site-command-203.test" exists, created with "--type=php"
     When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx {SITES_DIR}/bh-site-command-203.test/config/nginx.off'
@@ -489,7 +489,8 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'bin/ee site php-compat bh-site-command-203.test --php=8.4 --format=json' with a timeout of 240 seconds
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-203.test for sure (no root under /var/www), so the site record's /var/www/htdocs is taken as the directory nginx serves."
+    # nginx still reads its conf directory from the site's volume, which the host no longer shows.
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-203.test for sure (nginx.conf: a mount of the nginx container over it), so every release is checked."
     When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx.off {SITES_DIR}/bh-site-command-203.test/config/nginx'
     Then the command should succeed
 
