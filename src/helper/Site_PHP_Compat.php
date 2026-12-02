@@ -862,6 +862,13 @@ class Site_PHP_Compat {
 			$this->scan_path = '/var/www/' . $this->wordpress_hint( $code, $rel );
 		}
 		$this->old_releases_served = '' !== $this->served && $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
+		list( $short_open_tag, $locked ) = $this->short_open_tag();
+		$pools = self::names( array_keys( $this->site_pools() ) ) . ' (nginx passes PHP to: ' . self::names( array_unique( $this->fastcgi ) ) . ')';
+		$tag   = var_export( $short_open_tag, true ) . ( $locked ? ', locked' : '' );
+		$first = self::names( $this->require );
+		EE::debug( "php-compat: FPM pools that may serve the site: $pools; short_open_tag $tag; files PHP loads first: $first." );
+		$served = var_export( $this->old_releases_served, true );
+		EE::debug( "php-compat: path sent to the scanner (on a wp site, where WordPress probably is): {$this->scan_path}; old releases served: $served." );
 		if ( $this->settings ) {
 			$this->ee_entries[] = [ 'PHP settings', 'PHP settings this check can\'t follow: ' . implode( '; ', array_unique( $this->settings ) ) ];
 		}
@@ -1431,10 +1438,37 @@ class Site_PHP_Compat {
 			return [ true, true ];
 		}
 		// FPM's ini files with no value: PHP's own default, on.
-		$fpm   = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
-		$base  = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
+		$fpm  = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
+		$base = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
+		$each = [];
+		foreach ( $this->site_pools() as $pool ) {
+			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
+			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
+		}
+		$each = $each ?: [ [ $base, false ] ];
+		// Checked before array_unique(), which takes null for false.
+		$unknown = in_array( null, array_column( $each, 0 ), true );
+		$each    = array_unique( $each, SORT_REGULAR );
+
+		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
+	}
+
+	/**
+	 * @param string[] $items Names for a debug line.
+	 *
+	 * @return string Them cleaned and comma-separated, or none.
+	 */
+	protected static function names( array $items ) {
+		return $items ? implode( ', ', array_map( [ __CLASS__, 'clean' ], $items ) ) : 'none';
+	}
+
+	/**
+	 * @return array[] The FPM pools that may serve the site, by name.
+	 */
+	protected function site_pools() {
 		$pools = array_filter(
-			$tags['pools'],
+			$this->short_open_tag['pools'],
 			function ( $name ) {
 				return ! in_array( strtolower( $name ), [ '', 'global' ], true );
 			},
@@ -1446,22 +1480,9 @@ class Site_PHP_Compat {
 				return in_array( self::listen_key( $pool['listen'] ?? '' ), $this->fastcgi, true );
 			}
 		);
-		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
-		if ( ! $site || preg_grep( '/\$/', $this->fastcgi ) ) {
-			$site = $pools;
-		}
-		$each = [];
-		foreach ( $site as $pool ) {
-			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
-			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
-		}
-		$each = $each ?: [ [ $base, false ] ];
-		// Checked before array_unique(), which takes null for false.
-		$unknown = in_array( null, array_column( $each, 0 ), true );
-		$each    = array_unique( $each, SORT_REGULAR );
 
-		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
-		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
+		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
+		return ! $site || preg_grep( '/\$/', $this->fastcgi ) ? $pools : $site;
 	}
 
 	/**
@@ -1547,7 +1568,7 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
+	 * Sets COMPAT_SERVED from the files nginx loads from config/nginx/: the one literal root under /var/www, else the record's,
 	 * or none when the record isn't a served root, config/nginx/ or an include_path names a releases/ folder, config/nginx/
 	 * includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the path sent's `current`.
 	 *
@@ -1558,29 +1579,112 @@ class Site_PHP_Compat {
 	protected function read_nginx_roots( $site_data ) {
 		$this->fastcgi = [];
 
-		$roots     = [];
-		$params    = [];
-		$first     = null;
-		$releases  = false;
-		$paths     = [];
-		$dir       = $site_data->site_fs_path . '/config/nginx';
-		$files     = self::files_under( $dir, $outside );
-		$mounts    = $this->nginx_mounts( $dir );
-		$sure      = ! $outside;
-		$main_conf = realpath( "$dir/conf.d/main.conf" );
-		foreach ( $files as $file ) {
-			$main = $main_conf === $file;
-			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
+		list( $roots, $params, $first, $releases, $paths, $read, $where ) = $this->read_nginx_files( $site_data->site_fs_path . '/config/nginx' );
+		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
+		if ( ! $roots ) {
+			$where = $where ?? 'no root under /var/www';
+		} elseif ( null === $served ) {
+			$where = $where ?? 'a second root at ' . array_values( $roots )[1];
+		}
+		foreach ( $params as list( $path, $at ) ) {
+			if ( null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) ) ) {
 				continue;
 			}
-			$read = self::nginx_file(
+			$where = $where ?? $at;
+		}
+
+		$db   = self::container_path( (string) $site_data->site_container_fs_path );
+		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
+		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
+		$sure = null === $where;
+		if ( ! $sure ) {
+			// An unsure read may have missed where nginx passes PHP: then every pool counts.
+			$this->fastcgi = [];
+		}
+		foreach ( $this->include_paths as $entry ) {
+			$releases = $releases || self::into_releases( $entry );
+			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
+		}
+		$this->served = $sure ? $served : $db;
+		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
+		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
+		if ( $none ) {
+			$this->served = '';
+		}
+		$how   = $sure ? 'read for sure' : "not sure ($where)";
+		$found = self::names( $read ) . '; roots under /var/www: ' . self::names( array_keys( $roots ) );
+		EE::debug( "php-compat: nginx files read: $found; $how; COMPAT_SERVED '{$this->served}'." );
+		$unsure = "Couldn't read config/nginx/ of {$this->site} for sure ($where)";
+		if ( $none && $sure ) {
+			EE::warning( "The nginx or PHP config of {$this->site} has a path that can lead into another release, so every release is checked." );
+		} elseif ( $none ) {
+			EE::warning( "$unsure, so every release is checked." );
+		} elseif ( ! $sure ) {
+			EE::warning( "$unsure, so the site record's $db is taken as the directory nginx serves." );
+		} elseif ( $hint !== $db ) {
+			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
+		}
+
+		return [ $hint, $sure ];
+	}
+
+	/**
+	 * Reads the files nginx loads from config/nginx/, from nginx.conf along its includes.
+	 *
+	 * @param string $dir The site's config/nginx/.
+	 *
+	 * @return array [ roots under /var/www => where first, [ PHP script path, where ], main.conf's first root, whether a
+	 *               path names a releases/ folder or an include a file from elsewhere, [ path, live_prefix() ], files read,
+	 *               where the read first stopped being sure or null ]
+	 */
+	protected function read_nginx_files( $dir ) {
+		$roots    = [];
+		$params   = [];
+		$first    = null;
+		$releases = false;
+		$paths    = [];
+		$read     = [];
+		$where    = null;
+		$base     = (string) realpath( $dir );
+		$mounts   = $this->nginx_mounts( $dir );
+		$main     = realpath( "$dir/conf.d/main.conf" );
+		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
+		$todo = [ is_file( "$dir/nginx.conf" ) ? realpath( "$dir/nginx.conf" ) : $main ];
+		while ( $todo ) {
+			$file = array_shift( $todo );
+			if ( false === $file || isset( $read[ $file ] ) ) {
+				continue;
+			}
+			$rel           = self::clean( substr( $file, strlen( $base ) + 1 ) );
+			$read[ $file ] = $rel;
+			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
+				$read[ $file ] = "$rel (EE's own, not judged)";
+				continue;
+			}
+			$ok = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main, $dir, $files, $mounts ) {
+				function ( $name, array $args, $plain, $line ) use (
+					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $file, $rel, $main, $dir, $base, $mounts
+				) {
+					$at = "$rel line $line";
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					// A file outside config/nginx/ isn't read here, and may route PHP into any release.
-					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0], $dir, $files, $mounts ) );
+					$found = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $mounts ) : [];
+					if ( null === $found ) {
+						// A file outside config/nginx/ isn't read here, and may route PHP into any release.
+						$releases = true;
+						EE::debug( "php-compat: $at includes " . self::clean( $args[0] ) . ', which can be a file outside config/nginx/: not read.' );
+					}
+					foreach ( (array) $found as $included ) {
+						$real = realpath( $included );
+						// A link out of config/nginx/ leads to the nginx container's file, not this host's.
+						if ( false === $real || 0 !== strpos( $real, "$base/" ) ) {
+							$where = $where ?? $at;
+						} else {
+							$todo[] = $real;
+						}
+					}
 					$path = self::path_of( $name, $args );
 					if ( null !== $path ) {
 						$paths[] = [ $path, self::live_prefix( $path ) ];
@@ -1595,14 +1699,14 @@ class Site_PHP_Compat {
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
 						if ( ! preg_match( self::NGINX_ROOT_VARS, $args[1] ) ) {
-							$params[] = self::container_path( $args[1] );
+							$params[] = [ self::container_path( $args[1] ), $at ];
 						}
 						return;
 					}
 					// The Lua module reads these blocks itself, not as nginx directives.
 					$lua = '_by_lua_block' === substr( $name, -13 );
 					if ( $lua || ( ( 'root' === $name || 'alias' === $name ) && ( ! $plain || 1 !== count( $args ) ) ) ) {
-						$sure = false;
+						$where = $where ?? $at;
 						return;
 					}
 					if ( 'root' !== $name && 'alias' !== $name ) {
@@ -1612,49 +1716,20 @@ class Site_PHP_Compat {
 					$in_www = null !== self::www_rel( $path );
 					// The scanner refuses a control character.
 					if ( self::odd_path( $path ) || ( $in_www && ( 'alias' === $name || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
-						$sure = false;
+						$where = $where ?? $at;
 					} elseif ( $in_www ) {
-						$roots[ $path ] = true;
-						$first          = $main && null === $first ? $path : $first;
+						$roots[ $path ] = $roots[ $path ] ?? $at;
+						$first          = $main === $file && null === $first ? $path : $first;
 					}
-				}
+				},
+				$line
 			);
-			$sure = $sure && $read;
-		}
-		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
-		foreach ( $params as $path ) {
-			$sure = $sure && null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) );
-		}
-
-		$db   = self::container_path( (string) $site_data->site_container_fs_path );
-		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
-		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
-		$sure = $sure && null !== $served;
-		if ( ! $sure ) {
-			// An unsure read may have missed where nginx passes PHP: then every pool counts.
-			$this->fastcgi = [];
-		}
-		foreach ( $this->include_paths as $entry ) {
-			$releases = $releases || self::into_releases( $entry );
-			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
-		}
-		$this->served = $sure ? $served : $db;
-		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
-		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
-		if ( $none ) {
-			$this->served = '';
-			$why          = "Couldn't read config/nginx/ of {$this->site} for sure";
-			if ( $sure ) {
-				$why = "The nginx or PHP config of {$this->site} has a path that can lead into another release";
+			if ( ! $ok ) {
+				$where = $where ?? ( $line ? "$rel line $line" : $rel );
 			}
-			EE::warning( "$why, so every release is checked." );
-		} elseif ( ! $sure ) {
-			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
-		} elseif ( $hint !== $db ) {
-			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
 		}
 
-		return [ $hint, $sure ];
+		return [ $roots, $params, $first, $releases, $paths, $read, $where ];
 	}
 
 	/**
@@ -1771,29 +1846,30 @@ class Site_PHP_Compat {
 	/**
 	 * @param string   $file   An nginx include's argument.
 	 * @param string   $dir    The site's config/nginx/.
-	 * @param string[] $files  files_under( $dir ).
 	 * @param string[] $mounts nginx_mounts( $dir ).
 	 *
-	 * @return bool Whether it can name a file that isn't read from config/nginx/.
+	 * @return string[]|null Host paths of the files it loads from config/nginx/, in nginx's order; null when it can name a file from elsewhere.
 	 */
-	protected static function outside_nginx_conf( $file, $dir, array $files, array $mounts ) {
+	protected static function included( $file, $dir, array $mounts ) {
 		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
 		$path = preg_replace( '#/\.(?=/|$)#', '', self::container_path( $path ) );
 		if ( preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
-			return true;
+			return null;
 		}
-		// nginx globs with * ? [, and a missing plain include fails `nginx -t` unless a mount brings it in.
 		$literal = preg_replace( '/[*?[].*/s', '', $path );
-		if ( $literal === $path && ! in_array( realpath( $dir . substr( $path, strlen( self::NGINX_CONF ) ) ), $files, true ) ) {
-			return true;
-		}
 		foreach ( $mounts as $dst ) {
 			if ( 0 === strpos( "$dst/", $literal ) || 0 === strpos( $literal, "$dst/" ) ) {
-				return true;
+				return null;
 			}
 		}
+		$host = $dir . substr( $path, strlen( self::NGINX_CONF ) );
+		if ( $literal !== $path ) {
+			// glob(3) as nginx calls it: sorted, `*` skips dotfiles, no match loads nothing.
+			return glob( $host ) ?: [];
+		}
 
-		return false;
+		// A missing plain include fails `nginx -t` unless a mount brings it in.
+		return file_exists( $host ) || is_link( $host ) ? [ $host ] : null;
 	}
 
 	/**
@@ -1840,23 +1916,29 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Calls $directive( name, args, plain ) for each directive and block of an nginx file, as nginx_directives() reads it.
+	 * Calls $directive( name, args, plain, line ) for each directive and block of an nginx file, as nginx_directives() reads it.
 	 *
 	 * @param string   $path      File.
 	 * @param callable $directive Called per directive.
+	 * @param int      $line      Set to the line nginx would refuse, or the last line read.
 	 *
 	 * @return bool Whether the whole file was read and nginx would accept its syntax.
 	 */
-	protected static function nginx_file( $path, callable $directive ) {
+	protected static function nginx_file( $path, callable $directive, &$line = 0 ) {
 		$state = [];
 		$ok    = true;
+		$line  = 0;
 		$read  = self::each_line(
 			$path,
-			function ( $line ) use ( &$state, &$ok, $directive ) {
-				$found = $ok && null !== $line ? self::nginx_directives( "$line\n", $state ) : null;
+			function ( $text ) use ( &$state, &$ok, &$line, $directive ) {
+				if ( ! $ok ) {
+					return;
+				}
+				++$line;
+				$found = null === $text ? null : self::nginx_directives( "$text\n", $state );
 				$ok    = null !== $found;
 				foreach ( (array) $found as list( $name, $args, $plain ) ) {
-					$directive( $name, $args, $plain );
+					$directive( $name, $args, $plain, $line );
 				}
 			}
 		);
@@ -2000,44 +2082,6 @@ class Site_PHP_Compat {
 		$names = is_dir( $dir ) ? scandir( $dir ) : false;
 
 		return false === $names ? [] : array_values( array_diff( $names, [ '.', '..' ] ) );
-	}
-
-	/**
-	 * @param string $dir     Directory.
-	 * @param bool   $outside Set when a link below it leads out of it; that target is the nginx container's, not the host's.
-	 *
-	 * @return string[] Real paths of the regular files below it, links inside it followed, each directory once.
-	 */
-	protected static function files_under( $dir, &$outside = false ) {
-		$base    = realpath( $dir );
-		$files   = [];
-		$todo    = false === $base ? [] : [ $base ];
-		$seen    = [];
-		$outside = false;
-		while ( $todo ) {
-			$current = array_pop( $todo );
-			foreach ( self::entries( $current ) as $name ) {
-				$real = realpath( "$current/$name" );
-				if ( false === $real ) {
-					// A dangling link usually leads into the nginx container: not the host's, so not sure either.
-					$outside = $outside || is_link( "$current/$name" );
-					continue;
-				}
-				if ( isset( $seen[ $real ] ) ) {
-					continue;
-				}
-				$seen[ $real ] = true;
-				if ( $real !== $base && 0 !== strpos( $real, "$base/" ) ) {
-					$outside = true;
-				} elseif ( is_dir( $real ) ) {
-					$todo[] = $real;
-				} elseif ( is_file( $real ) ) {
-					$files[] = $real;
-				}
-			}
-		}
-
-		return $files;
 	}
 
 	/**
@@ -3602,6 +3646,10 @@ class Site_PHP_Compat {
 		}
 		$this->phar_named_by = $report['phar_named_by'];
 		$this->old_releases  = $report['excluded_old_releases'];
+		$live                = null === $this->wordpress ? 'none' : self::clean( $this->wordpress['dir'] . ' ' . $this->wordpress['version'] );
+		$others              = count( $this->other_installs );
+		$old                 = count( $this->old_releases );
+		EE::debug( "php-compat: the scanner's live WordPress: $live; other installs judged by version: $others; old releases left out: $old." );
 	}
 
 	/**
