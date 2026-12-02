@@ -472,7 +472,10 @@ Feature: Check the PHP compatibility of a site's code
   Scenario: A stopped nginx container's mounts still count
     Given the compat-scanner image is available
     And the site "bh-site-command-200.test" exists, created with "--type=php"
-    # The mount into custom/ from the previous scenario stays when the container stops.
+    When I write "location /x/ { return 204; }\n" to the file "{SITES_DIR}/bh-site-command-200.test/nginx-extra/extra.conf"
+    And I write "services:\n  nginx:\n    volumes:\n      - ./nginx-extra/extra.conf:/usr/local/openresty/nginx/conf/custom/extra.conf:ro\n" to the file "{SITES_DIR}/bh-site-command-200.test/user-docker-compose/nginx.yml"
+    And I run 'bin/ee site enable bh-site-command-200.test --refresh --force'
+    Then the command should succeed
     When I run 'docker stop $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
     Then the command should succeed
     When I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
