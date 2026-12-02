@@ -489,7 +489,8 @@ Feature: Check the PHP compatibility of a site's code
     And the site "bh-site-command-203.test" exists, created with "--type=php"
     When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx {SITES_DIR}/bh-site-command-203.test/config/nginx.off'
     Then the command should succeed
-    When I run 'bin/ee site php-compat bh-site-command-203.test --php=8.4 --format=json' with a timeout of 240 seconds
+    # exec: the timeout then reaches ee itself, not only the shell around it.
+    When I run 'exec bin/ee site php-compat bh-site-command-203.test --php=8.4 --format=json' with a timeout of 240 seconds
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
     # nginx still reads its conf directory from the site's volume, which the host no longer shows.
