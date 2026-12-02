@@ -273,18 +273,18 @@ Feature: Check the PHP compatibility of a site's code
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
     # Into a releases/ folder, nginx may serve an old release: none is left out.
     When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so every release is checked."
     # A variable above current may lead nginx into any release too.
     When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so every release is checked."
 
   @wp
   Scenario: An nginx include of a file outside config/nginx/ checks every release
@@ -342,16 +342,44 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "checked.dir" in STDOUT should be "{SITES_DIR}/bh-site-command-188.test/app"
     And the docker container "ee-php-compat-bh-site-command-188.test" should not exist
 
-  @wp
-  Scenario: A large geo file in the site's nginx config doesn't stop the check
+  Scenario: Only the files nginx loads from config/nginx/ decide the root it serves
     Given the compat-scanner image is available
-    And the site "bh-site-command-195.test" exists, created with "--type=wp"
-    When I run 'awk "BEGIN { print \"geo \$banned {\"; for ( i = 0; i < 90000; i++ ) printf \"\t10.%d.%d.%d 1;\n\", i % 250, int( i / 250 ) % 250, i % 200; print \"}\" }" > {SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf'
-    Then the file "{SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf" should contain "geo $banned {"
-    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4 --format=json'
+    And the site "bh-site-command-199.test" exists, created with "--type=php"
+    And I write "<?php\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-199.test/app/htdocs/legacy.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-199.test/app/htdocs" readable by everyone
+    # Beside the config on a real server: a script, a git checkout, old copies with another root. nginx loads none of them.
+    And I write "#!/bin/sh\nfor ip in $(curl -s https://example.com/ips); do echo deny $ip; done > custom/deny.conf\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/ip.sh"
+    And I write "ref: refs/heads/main\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/.git/HEAD"
+    And I write "server {\n\troot /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf.prev"
+    And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/user.conf.bak"
+    And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/.old.conf"
+    # A big geo map that main.conf does include.
+    When I run 'awk "BEGIN { print \"geo \$banned {\"; for ( i = 0; i < 90000; i++ ) printf \"\t10.%d.%d.%d 1;\n\", i % 250, int( i / 250 ) % 250, i % 200; print \"}\" }" > {SITES_DIR}/bh-site-command-199.test/config/nginx/banned_geo.conf && sed -i "1i include /usr/local/openresty/nginx/conf/banned_geo.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
-    And the JSON field "wordpress.supports" in STDOUT should be "true"
+    And the JSON field "errors" in STDOUT should be "1"
+    And STDERR should be empty
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat: nginx files read: nginx.conf, mime.types, conf.d/main.conf, banned_geo.conf, "
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "custom/admin-tools.conf (EE's own, not judged)"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "; read for sure; COMPAT_SERVED '/var/www/htdocs'."
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "ip.sh"
+    # A file nginx does load that this check can't read: the warning names it.
+    When I write "#!/bin/sh\necho deny 10.0.0.1\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (custom/deny.conf line 2), so the site record's /var/www/htdocs is taken as the directory nginx serves."
+    # An include outside EE's own set counts too.
+    When I run 'rm {SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf && sed -i "1i include /usr/local/openresty/nginx/conf/extra/*.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I write "server {\n\tlisten 8080;\n\troot /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/extra/old.conf"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (a second root at extra/old.conf line 3), so the site record's /var/www/htdocs is taken as the directory nginx serves."
 
   @wp
   Scenario: With nothing to check the message names the directory checked, and a release layout under htdocs is found
