@@ -1388,9 +1388,7 @@ class Site_PHP_Compat {
 		$settings = self::php_settings( $text, 'ini' );
 		// A variable where a key can stand, or text PCRE fails on, may hold any setting.
 		if ( null === $settings || preg_match( '/^[^=\n]*\$/m', $text ) ) {
-			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
-			$this->short_open_tag['section'] = true;
-			$this->include_paths[]           = '$';
+			$this->unknown_php_value();
 		}
 		foreach ( (array) $settings as list( $key, $value, $quoted ) ) {
 			if ( 'short_open_tag' !== $key ) {
@@ -1400,6 +1398,15 @@ class Site_PHP_Compat {
 				$this->short_open_tag['section'] = true;
 			}
 		}
+	}
+
+	/**
+	 * A PHP_VALUE this check can't read may turn short tags on, prepend a file or set include_path.
+	 */
+	protected function unknown_php_value() {
+		$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
+		$this->short_open_tag['section'] = true;
+		$this->include_paths[]           = '$';
 	}
 
 	/**
@@ -1663,6 +1670,9 @@ class Site_PHP_Compat {
 		}
 		$releases = null !== $why;
 		$where    = null === $why ? null : "$name: $why";
+		if ( $releases ) {
+			$this->unknown_php_value();
+		}
 		while ( $todo ) {
 			$file = array_shift( $todo );
 			if ( false === $file || isset( $read[ $file ] ) ) {
@@ -1686,7 +1696,8 @@ class Site_PHP_Compat {
 					list( $found, $why ) = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $base, $mounts, $image ) : [ [], null ];
 					$todo                = array_merge( $todo, $found );
 					if ( null !== $why ) {
-						// nginx may load a file this read doesn't see, which may route PHP into any release.
+						// nginx may load a file this read doesn't see, which may route PHP into any release or set a PHP_VALUE.
+						$this->unknown_php_value();
 						$releases = true;
 						$where    = $where ?? "$at: $why";
 						EE::debug( "php-compat: $at includes " . self::clean( $args[0] ) . ": $why." );
@@ -1731,7 +1742,8 @@ class Site_PHP_Compat {
 				$line
 			);
 			if ( ! $ok ) {
-				// An include after where the read stopped may route PHP into any release.
+				// The rest of the file may include one, or set a PHP_VALUE, this read doesn't see.
+				$this->unknown_php_value();
 				$releases = true;
 				$where    = $where ?? ( $line ? "$rel line $line" : $rel );
 			}
@@ -1925,7 +1937,8 @@ class Site_PHP_Compat {
 	 */
 	protected function nginx_mounts( $dir ) {
 		$site    = 'label=io.easyengine.site=' . $this->site;
-		$ps      = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
+		// A stopped container gets the same mounts when it starts.
+		$ps      = $this->docker( [ 'docker', 'ps', '-aq', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
 		$ids     = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
 		$inspect = $ids ? $this->docker( array_merge( [ 'docker', 'inspect', '--format', '{{json .Mounts}}' ], $ids ), 60 ) : $ps;
 		$lists   = [];
