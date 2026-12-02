@@ -13,7 +13,8 @@ use function EE\Utils\get_flag_value;
 /**
  * `ee site php-compat`: runs the compat-scanner image against a site's code and prints its verdict or estimate.
  *
- * Output goes through `echo` only: EE::exec(), EE::launch() and EE::log() would put findings into ee.log.
+ * Results go to stdout through `echo`, progress to stderr through fwrite(); never EE::exec(), EE::launch() or EE::log(), which would put
+ * findings into ee.log.
  */
 class Site_PHP_Compat {
 
@@ -287,6 +288,9 @@ class Site_PHP_Compat {
 	/** @var bool Set during cleanup(), so a second signal can't interrupt it. */
 	protected $cleaning = false;
 
+	/** @var bool Whether a person reads this check: table format, not --estimate or --cancel. */
+	protected $announce = false;
+
 	/** @var float|null When the scan container started, while a terminal shows its progress line. */
 	protected $progress_since;
 
@@ -379,7 +383,8 @@ class Site_PHP_Compat {
 			} elseif ( $this->estimate ) {
 				$result = $this->run_estimate( $site_data );
 			} else {
-				$result = $this->run_scan( $site_data, (int) $timeout, $output, 'table' === $format );
+				$this->announce = 'table' === $format;
+				$result         = $this->run_scan( $site_data, (int) $timeout, $output );
 			}
 			$this->result_status = $result['doc']['status'];
 		} finally {
@@ -484,17 +489,16 @@ class Site_PHP_Compat {
 	 * @param object $site_data Site record.
 	 * @param int    $timeout   --timeout.
 	 * @param string $output    --output path, or null.
-	 * @param bool   $announce  Estimate first and show progress, for a person reading the table.
 	 *
 	 * @return array 'doc' (summary to print) and 'report' (decoded report, ok only).
 	 */
-	protected function run_scan( $site_data, $timeout, $output, $announce ) {
+	protected function run_scan( $site_data, $timeout, $output ) {
 		$started = $this->start( $site_data );
 		if ( isset( $started['doc'] ) ) {
 			return $started;
 		}
 		list( $image, $code ) = $started;
-		if ( $announce ) {
+		if ( $this->announce ) {
 			$early = $this->estimate_first( $site_data, $image, $code );
 			if ( null !== $early ) {
 				return $early;
@@ -515,10 +519,9 @@ class Site_PHP_Compat {
 		$name                   = $this->container_name();
 		$this->active_container = $name;
 		// phpcs:ignore PHPCompatibility.PHP.NewFunctions.stream_isattyFound -- PHP 7.2+; EE needs 7.4.
-		$this->progress_since   = $announce && stream_isatty( STDOUT ) ? microtime( true ) : null;
+		$this->progress_since   = $this->announce && stream_isatty( STDERR ) ? microtime( true ) : null;
 		$run                    = $this->docker( $this->docker_run_args( 'scan', $image, $site_data, $code, $out, $timeout ), $timeout + self::PROCESS_MARGIN, true );
-		if ( $announce ) {
-			$this->end_progress();
+		if ( $this->announce ) {
 			self::say( '' );
 		}
 		if ( $run['timed_out'] ) {
@@ -673,22 +676,23 @@ class Site_PHP_Compat {
 		self::say( "Estimating how long the check of $site for PHP $target will take. This can take a minute or two." );
 		$started = microtime( true );
 		$result  = $this->estimate( $site_data, $image, $code );
-		$doc     = $result['doc'];
-		$this->log_result( $doc, microtime( true ) - $started, true );
 		// A cancelled estimate reads as a failed one.
 		if ( $this->cancel_requested() ) {
 			return $this->cancelled();
 		}
+		$doc = $result['doc'];
+		$this->log_result( $doc, microtime( true ) - $started, true );
 		// The estimate lists the files as the check does.
 		if ( 'no_code_found' === $doc['status'] ) {
 			return $result;
 		}
-		if ( 'ok' === $doc['status'] ) {
+		// With only this check's own entries to report there is nothing to time.
+		if ( 'ok' === $doc['status'] && $doc['php_files'] > 0 ) {
 			$this->expected = self::duration( $doc['estimated_seconds'], $doc['estimated_seconds_low'], $doc['estimated_seconds_high'] );
 			$files          = self::count_of( $doc['php_files'], 'PHP file', true );
 			$components     = self::count_of( $doc['components'], 'component', true );
 			self::say( "It should take {$this->expected}: $files, " . self::size( $doc['php_bytes'] ) . ", $components." );
-		} else {
+		} elseif ( 'ok' !== $doc['status'] ) {
 			self::say( "Couldn't estimate how long it will take (" . self::clean( $doc['detail'] ) . '); checking anyway.' );
 		}
 		self::say( "Checking $site for PHP $target. To stop it, run: ee site php-compat $site --cancel" );
@@ -2735,6 +2739,9 @@ class Site_PHP_Compat {
 		$mismatch = "the scanner image doesn't match this EasyEngine; run `docker pull $image` and try again";
 		$timeout  = null === $contract ? self::PULL_TIMEOUT : self::REPULL_TIMEOUT;
 		EE::debug( "Pulling $image." );
+		if ( $this->announce ) {
+			self::say( 'Getting the ' . self::IMAGE . ' image. This is needed once per EasyEngine version and can take a few minutes.' );
+		}
 		$pull = $this->docker( [ 'docker', 'pull', '--quiet', $image ], $timeout, true );
 		if ( 0 !== $pull['code'] || $pull['timed_out'] ) {
 			$why = $pull['timed_out'] ? "timed out after $timeout s" : self::first_line( $pull['stderr'] );
@@ -3014,6 +3021,8 @@ class Site_PHP_Compat {
 	protected function docker( array $argv, $timeout, $bounded = false ) {
 		EE::debug( 'COMMAND: ' . implode( ' ', array_map( 'escapeshellarg', $argv ) ) );
 		$run = $this->run_process( $argv, $timeout, $bounded );
+		// Before the debug line, which would land on the progress line.
+		$this->end_progress();
 		EE::debug( 'RETURN CODE: ' . var_export( $run['code'], true ) );
 
 		return $run;
@@ -3118,13 +3127,14 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Print a line while the check runs. Not echo: PHP stops at an echo to a terminal that is gone, and a check outlives its terminal.
+	 * Print a progress line on stderr, so stdout holds only the result. Not echo: PHP stops at an echo to a terminal that is gone,
+	 * and a check outlives its terminal.
 	 *
 	 * @param string $text Text.
 	 * @param string $end  Line end.
 	 */
 	protected static function say( $text, $end = "\n" ) {
-		@fwrite( STDOUT, $text . $end ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- nobody may read it any more.
+		@fwrite( STDERR, $text . $end ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- nobody may read it any more.
 	}
 
 	/**
@@ -4452,18 +4462,25 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Remove this run's estimate container, which a timeout or a cancel leaves running.
+	 * Remove this run's estimate container, which a timeout or a cancel leaves running. The label stays until that worked, so a
+	 * removal a signal or a cancel cuts short is retried by cleanup().
 	 */
 	protected function remove_estimate_container() {
 		if ( null === $this->estimate_label ) {
 			return;
 		}
-		$label                = 'label=ee-php-compat-estimate=' . $this->estimate_label;
-		$this->estimate_label = null;
-		$ids                  = $this->docker( [ 'docker', 'ps', '-aq', '--filter', $label ], 60 );
-		foreach ( preg_split( '/\s+/', trim( $ids['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $id ) {
-			$this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
+		$ids = $this->docker( [ 'docker', 'ps', '-aq', '--filter', 'label=ee-php-compat-estimate=' . $this->estimate_label ], 60 );
+		if ( 0 !== $ids['code'] ) {
+			return;
 		}
+		foreach ( preg_split( '/\s+/', trim( $ids['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $id ) {
+			$rm = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
+			// --rm may have removed it in the meantime.
+			if ( 0 !== $rm['code'] && ! preg_match( '/no such container/i', $rm['stderr'] ) ) {
+				return;
+			}
+		}
+		$this->estimate_label = null;
 	}
 
 	/**
