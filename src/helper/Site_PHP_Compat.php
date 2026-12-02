@@ -1649,7 +1649,8 @@ class Site_PHP_Compat {
 		$mounts   = $this->nginx_mounts( $dir );
 		$main     = realpath( "$dir/conf.d/main.conf" );
 		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
-		$entry    = self::included( is_file( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf', $dir, $mounts );
+		$name     = is_file( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
+		$entry    = is_file( "$dir/$name" ) ? self::included( $name, $dir, $mounts ) : [];
 		$releases = null === $entry;
 		$todo     = array_map( 'realpath', (array) $entry );
 		while ( $todo ) {
