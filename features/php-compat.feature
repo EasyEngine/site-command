@@ -469,6 +469,47 @@ Feature: Check the PHP compatibility of a site's code
     And STDERR should match "/Couldn't read config\/nginx\/ of bh-site-command-200\.test for sure \(conf\.d\/main\.conf line \d+: a mount of the nginx container over it\), so every release is checked\./"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "custom/user.conf"
 
+  Scenario: A stopped nginx container's mounts still count
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    # The mount into custom/ from the previous scenario stays when the container stops.
+    When I run 'docker stop $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should match "/Couldn't read config\/nginx\/ of bh-site-command-200\.test for sure \(conf\.d\/main\.conf line \d+: a mount of the nginx container over it\), so every release is checked\./"
+    When I run 'docker start $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
+    Then the command should succeed
+
+  Scenario: A site without config/nginx/ is checked with the record's directory and returns at once
+    Given the compat-scanner image is available
+    And the site "bh-site-command-203.test" exists, created with "--type=php"
+    When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx {SITES_DIR}/bh-site-command-203.test/config/nginx.off'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-203.test --php=8.4 --format=json' with a timeout of 240 seconds
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-203.test for sure (no root under /var/www), so the site record's /var/www/htdocs is taken as the directory nginx serves."
+    When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx.off {SITES_DIR}/bh-site-command-203.test/config/nginx'
+    Then the command should succeed
+
+  Scenario: In EE's macOS layout a mount over the image's nginx.conf makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-205.test" exists, created with "--type=php"
+    When I run 'cp {SITES_DIR}/bh-site-command-205.test/config/nginx/nginx.conf {SITES_DIR}/bh-site-command-205.test/nginx-own.conf'
+    Then the command should succeed
+    When I write "services:\n  nginx:\n    volumes:\n      - ./nginx-own.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n" to the file "{SITES_DIR}/bh-site-command-205.test/user-docker-compose/nginx.yml"
+    And I run 'bin/ee site enable bh-site-command-205.test --refresh --force'
+    Then the command should succeed
+    # On the host only main.conf and custom/ are left, as on macOS; nginx reads the mounted nginx.conf.
+    When I run 'cd {SITES_DIR}/bh-site-command-205.test/config/nginx && mv nginx.conf {SITES_DIR}/bh-site-command-205.test/nginx.conf.off && mv fastcgi_params {SITES_DIR}/bh-site-command-205.test/fastcgi_params.off'
+    And I run 'bin/ee site php-compat bh-site-command-205.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-205.test for sure (nginx.conf: a mount of the nginx container over it), so every release is checked."
+    When I run 'mv {SITES_DIR}/bh-site-command-205.test/nginx.conf.off {SITES_DIR}/bh-site-command-205.test/config/nginx/nginx.conf && mv {SITES_DIR}/bh-site-command-205.test/fastcgi_params.off {SITES_DIR}/bh-site-command-205.test/config/nginx/fastcgi_params'
+    Then the command should succeed
+
   @wp
   Scenario: With nothing to check the message names the directory checked, and a release layout under htdocs is found
     Given the compat-scanner image is available
