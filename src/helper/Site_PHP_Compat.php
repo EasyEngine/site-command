@@ -1658,18 +1658,23 @@ class Site_PHP_Compat {
 		$mounts   = $this->nginx_mounts( $dir );
 		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
 		$name = file_exists( "$dir/nginx.conf" ) || is_link( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
-		$todo = [];
-		$why  = null;
+		$todo  = [];
+		$where = null;
 		$image = 'nginx.conf' === $name ? [] : self::NGINX_IMAGE_FILES;
+		if ( $image ) {
+			// The image's own nginx.conf, unless a mount puts another one in its place.
+			$why   = self::included( 'nginx.conf', $dir, $base, $mounts, [ 'nginx.conf' ] )[1];
+			$where = null === $why ? null : "nginx.conf: $why";
+		}
 		if ( file_exists( "$dir/$name" ) || is_link( "$dir/$name" ) ) {
 			list( $todo, $why ) = self::included( $name, $dir, $base, $mounts );
+			$where              = $where ?? ( null === $why ? null : "$name: $why" );
 		}
-		if ( null !== $why && ! $todo ) {
+		if ( null !== $where && ! $todo ) {
 			// Read main.conf anyway, so its PHP_VALUE still counts.
 			$todo = self::included( 'conf.d/main.conf', $dir, $base, $mounts )[0];
 		}
-		$releases = null !== $why;
-		$where    = null === $why ? null : "$name: $why";
+		$releases = null !== $where;
 		if ( $releases ) {
 			$this->unknown_php_value();
 		}
@@ -1899,12 +1904,15 @@ class Site_PHP_Compat {
 		$host = $dir . substr( $path, strlen( self::NGINX_CONF ) );
 		// glob(3) as nginx calls it: sorted, `*` skips dotfiles, no match loads nothing.
 		$matches = $glob ? glob( $host ) : [ $host ];
-		// The glob's directory, or the nearest one that exists: a link there resolves in the nginx container.
-		$parent = $glob ? $dir . substr( dirname( "{$literal}x" ), strlen( self::NGINX_CONF ) ) : $base;
-		while ( ! file_exists( $parent ) && ! is_link( $parent ) ) {
-			$parent = dirname( $parent );
+		$parent = $base;
+		if ( $glob ) {
+			// The glob's directory, or the nearest one that exists: a link there resolves in the nginx container.
+			$parent = $dir . substr( dirname( "{$literal}x" ), strlen( self::NGINX_CONF ) );
+			while ( ! file_exists( $parent ) && ! is_link( $parent ) ) {
+				$parent = dirname( $parent );
+			}
+			$parent = realpath( $parent );
 		}
-		$parent = realpath( $parent );
 		if ( false === $matches || ( $base !== $parent && 0 !== strpos( "$parent/", "$base/" ) ) ) {
 			$why = 'a link out of config/nginx/';
 		}
