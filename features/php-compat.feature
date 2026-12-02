@@ -9,10 +9,15 @@ Feature: Check the PHP compatibility of a site's code
     And the site "bh-site-command-180.test" exists, created with "--type=wp"
     And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n * Version: 1.0\n */\n$f = create_function( '', 'return 1;' );\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture/compat-fixture.php"
     And I make everything under "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture" readable by everyone
-    When I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4 --format=json'
+    When I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4 --format=json'
     Then the command should succeed
     And STDOUT should be valid JSON
+    # Only the document: the estimate a table check runs first never happens here.
     And STDOUT should match "/^\{.*\}\n?$/"
+    And STDERR should be empty
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat scan of bh-site-command-180.test for PHP 8.4: status ok"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "php-compat estimate of"
     And the JSON field "v" in STDOUT should be "1"
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "site" in STDOUT should be "bh-site-command-180.test"
@@ -27,7 +32,7 @@ Feature: Check the PHP compatibility of a site's code
     And the docker container "ee-php-compat-bh-site-command-180.test" should not exist
 
   @wp
-  Scenario: The table starts with the verdict line and ends with the static-analysis line
+  Scenario: The table says how long the check should take, then starts with the verdict line and ends with the static-analysis line
     Given "ee" is installed
     And the compat-scanner image is available
     And the site "bh-site-command-180.test" exists, created with "--type=wp"
@@ -35,6 +40,8 @@ Feature: Check the PHP compatibility of a site's code
     And I make everything under "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture" readable by everyone
     When I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4'
     Then the command should succeed
+    # Progress goes to stderr, so stdout holds only the result.
+    And STDERR should match "/Estimating how long the check of bh-site-command-180\.test for PHP 8\.4 will take\. This can take a minute or two\.\nIt should take about \d+ (seconds?|minutes?) \(\d+ to \d+\): [\d,]+ PHP files?, \d[\d.]* [KM]B, [\d,]+ components?\.\nChecking bh-site-command-180\.test for PHP 8\.4\. To stop it, run: ee site php-compat bh-site-command-180\.test --cancel\n\n/"
     And STDOUT should match "/^Not safe to upgrade bh-site-command-180\.test to PHP 8\.4: \d+ errors? in \d+ components?\. \d+ warnings?\. \d+ files? checked\.\n/"
     And STDOUT should contain "Compat Fixture 1.0 (plugin compat-fixture): 2 errors, "
     And STDOUT should contain "  compat-fixture.php:6"
@@ -183,6 +190,7 @@ Feature: Check the PHP compatibility of a site's code
     And STDOUT should contain "legacy.php:2"
     # Proves the run did log to ee.log, so the checks below can't pass on an empty log.
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat scan of bh-site-command-181.test for PHP 8.4: status ok"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat estimate of bh-site-command-181.test for PHP 8.4: status ok"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "create_function"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "RemovedFunctions"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "legacy.php"
@@ -353,7 +361,13 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'mkdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/* {SITES_DIR}/bh-site-command-189.test/app/wp-config.php {SITES_DIR}/bh-site-command-189.test/off/'
     And I run 'cd {SITES_DIR}/bh-site-command-189.test && {EE} site php-compat --php=8.4'
     Then the command should succeed
-    And STDOUT should contain "No PHP code found to check in bh-site-command-189.test. Looked for PHP in {SITES_DIR}/bh-site-command-189.test/app, except WordPress core and old releases nginx doesn't serve."
+    And STDOUT should be exactly:
+      """
+      No PHP code found to check in bh-site-command-189.test. Looked for PHP in {SITES_DIR}/bh-site-command-189.test/app, except WordPress core and old releases nginx doesn't serve.
+      """
+    # The estimate already found nothing to check, so no check runs.
+    And STDERR should contain "Estimating how long the check of bh-site-command-189.test"
+    And STDERR should not contain "Checking"
     When I run 'mv {SITES_DIR}/bh-site-command-189.test/off/* {SITES_DIR}/bh-site-command-189.test/app/htdocs/ && rmdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content-off'
     # A CI/CD deploy: WordPress and its wp-config.php in releases/1, current links to it, wp-cli.yml points there, the record still says htdocs.
     When I run 'cd {SITES_DIR}/bh-site-command-189.test/app/htdocs && mkdir -p releases/1 && for f in *; do [ "$f" = releases ] || mv "$f" releases/1/; done && mv releases/1/wp-content-off releases/1/wp-content && ln -s /var/www/htdocs/releases/1 current && printf "path: current/\n" > wp-cli.yml'
@@ -587,6 +601,104 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 
+  # Paused, the estimate a table check runs first can't end before the step after it.
+  Scenario: A table check whose estimate fails says so and checks anyway
+    Given the compat-scanner image is available
+    And the site "bh-site-command-184.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-184.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-184.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)" succeeds
+    And I run 'docker rm -f $(docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)'
+    Then the command should succeed
+    When I wait up to 900 seconds for the background command to finish
+    Then the command should succeed
+    And STDERR should match "/Estimating how long the check of bh-site-command-184\.test for PHP 8\.4 will take\. [^\n]+\nCouldn't estimate how long it will take \(the scanner [^\n]+\); checking anyway\.\nChecking bh-site-command-184\.test for PHP 8\.4\. [^\n]+\n/"
+    And STDOUT should match "/^(No PHP 8\.4|Can't confirm|Not safe) /"
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-184.test" should not exist
+    And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
+
+  # Paused, the estimate never answers: the client gives up after ESTIMATE_TIMEOUT plus the process margin (3 minutes).
+  Scenario: A table check whose estimate times out removes the estimate container, then checks
+    Given the compat-scanner image is available
+    And the site "bh-site-command-184.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-184.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-184.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)" succeeds
+    And I wait up to 300 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-184.test | grep -qx true" succeeds
+    # The check runs alone: the timed-out estimate is gone before it starts.
+    And I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-184.test'
+    Then STDOUT should be empty
+    When I wait up to 900 seconds for the background command to finish
+    Then the command should succeed
+    And STDERR should match "/Estimating how long the check of bh-site-command-184\.test for PHP 8\.4 will take\. [^\n]+\nCouldn't estimate how long it will take \(timed out after 120 s\); checking anyway\.\nChecking bh-site-command-184\.test for PHP 8\.4\. [^\n]+\n/"
+    And STDOUT should match "/^(No PHP 8\.4|Can't confirm|Not safe) /"
+    And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
+
+  Scenario: Deleting a site during the estimate a table check runs first stops the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-191.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-191.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-191.test)" succeeds
+    And I run 'bin/ee site delete bh-site-command-191.test --yes'
+    Then the command should succeed
+    And the site "bh-site-command-191.test" should not exist
+    When I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-191.test'
+    Then STDOUT should be empty
+    When I wait up to 120 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      The check of bh-site-command-191.test for PHP 8.4 was cancelled.
+      """
+    And STDERR should contain "Estimating how long the check of bh-site-command-191.test for PHP 8.4 will take."
+    And STDERR should not contain "Checking"
+    And the docker container "ee-php-compat-bh-site-command-191.test" should not exist
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-191.test" should not exist
+
+  Scenario: --cancel during the estimate a table check runs first stops the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-183.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-183.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-183.test)" succeeds
+    # The estimate runs under the check's site lock: a second check is busy before it prints anything.
+    And I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4'
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      A check or an estimate of bh-site-command-183.test is already running.
+      """
+    And STDERR should not contain "Estimating"
+    When I run 'bin/ee site php-compat bh-site-command-183.test --cancel'
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      Cancelled the check of bh-site-command-183.test.
+      """
+    When I wait up to 120 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      The check of bh-site-command-183.test for PHP 8.4 was cancelled.
+      """
+    And STDERR should contain "Estimating how long the check of bh-site-command-183.test for PHP 8.4 will take."
+    And STDERR should not contain "Checking"
+    When I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-183.test'
+    Then STDOUT should be empty
+    And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
+
+  Scenario: On a terminal a table check shows the time elapsed, and clears that line before the result
+    Given the compat-scanner image is available
+    And the site "bh-site-command-183.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null > {TMP}/tty.out'
+    Then the command should succeed
+    # cat -v keeps the escape sequences, which the STDOUT steps strip.
+    When I run 'cat -v {TMP}/tty.out'
+    And STDOUT should match "/\^MChecking: \d+s elapsed of about \d+ (seconds?|minutes?) \(\d+ to \d+\)\^\[\[K/"
+    And STDOUT should match "/\^\[\[K\^M\^\[\[K(\^M)?\n(No PHP 8\.4|Can't confirm|Not safe) /"
+
   Scenario: No temporary directory or container is left behind, also when the check times out
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
@@ -596,6 +708,13 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "status" in STDOUT should be "tool_error"
     And the JSON field "safe_to_upgrade" in STDOUT should be null
     And the JSON field "detail" in STDOUT should contain "timed out after 1 s"
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
+    And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
+    # In the table format the estimate runs first and doesn't count against --timeout.
+    When I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4 --timeout=1'
+    Then the command should succeed
+    And STDERR should match "/It should take about [^\n]+\nChecking bh-site-command-183\.test for PHP 8\.4\. /"
+    And STDOUT should match "/^The check of bh-site-command-183\.test for PHP 8\.4 didn't finish: timed out after 1 s/"
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 

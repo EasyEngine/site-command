@@ -1833,6 +1833,14 @@ class FeatureContext implements Context
 				EE::launch( 'docker rm -f ' . escapeshellarg( $name ), false, true );
 			}
 		}
+		// Estimate containers have no name: a killed run can leave one, even paused, which the next pause step would trip over.
+		$estimates = EE::launch( "docker ps -a --format '{{.ID}} {{.Label \"ee-php-compat-estimate-site\"}}' --filter label=ee-php-compat-estimate-site", false, true );
+		foreach ( array_filter( explode( "\n", trim( $estimates->stdout ) ) ) as $line ) {
+			list( $id, $site ) = explode( ' ', "$line ", 2 );
+			if ( 0 === strpos( trim( $site ), self::SITE_PREFIX ) ) {
+				EE::launch( 'docker rm -f ' . escapeshellarg( $id ), false, true );
+			}
+		}
 		// A directory whose container is still there may still be in use: keep it and say so.
 		$ps = EE::launch( "docker ps -a --format '{{.Names}}'", false, true );
 		if ( 0 !== $ps->return_code ) {
