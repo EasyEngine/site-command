@@ -36,6 +36,8 @@ class Site_PHP_Compat {
 	const CONTRACT       = '2';
 	// How long --cancel and delete wait for a stopped check to let go of the site lock; a request twice as old has no --cancel waiting.
 	const CANCEL_WAIT = 60;
+	// `docker rm -f` of a container that is gone, or that another process (a --cancel, a check's cleanup) is removing right now.
+	const RM_GONE = '/no such container|removal of container .* is already in progress/i';
 	const STDOUT_MAX     = 1048576;
 	const STDERR_MAX     = 65536;
 	const REPORT_MAX     = 134217728;
@@ -2246,8 +2248,7 @@ class Site_PHP_Compat {
 		foreach ( preg_split( '/\n/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
 			list( $id, $state ) = explode( ' ', "$line ", 2 );
 			$rm                 = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
-			// --rm may have removed it in the meantime.
-			if ( 0 !== $rm['code'] && ! preg_match( '/no such container/i', $rm['stderr'] ) ) {
+			if ( 0 !== $rm['code'] && ! preg_match( self::RM_GONE, $rm['stderr'] ) ) {
 				return 'could not remove the estimate container ' . self::clean( $id );
 			}
 			$running = $running || 'running' === trim( $state );
@@ -4475,8 +4476,7 @@ class Site_PHP_Compat {
 		}
 		foreach ( preg_split( '/\s+/', trim( $ids['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $id ) {
 			$rm = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
-			// --rm may have removed it in the meantime.
-			if ( 0 !== $rm['code'] && ! preg_match( '/no such container/i', $rm['stderr'] ) ) {
+			if ( 0 !== $rm['code'] && ! preg_match( self::RM_GONE, $rm['stderr'] ) ) {
 				return;
 			}
 		}
