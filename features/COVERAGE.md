@@ -1,6 +1,6 @@
 # site-command Behat coverage
 
-Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 20 features, 259 scenarios (299 with outlines expanded): main lane 263, `@wp` 25, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
+Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 20 features, 261 scenarios (301 with outlines expanded): main lane 265, `@wp` 25, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
 
 ## Tags
 
@@ -8,8 +8,8 @@ Suite for `easyengine/site-command` (the `ee site` command and the html site typ
 |---|---|---|
 | (none of the tags below) | 177 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
 | `@known-bug` | 0 | Scenarios that expose open bugs are kept outside this suite and come back with their fixes. The CI lanes still exclude the tag. |
-| `@destructive` | 12 | Restarts the GLOBAL nginx-proxy (proxy cache) or runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists). Every scenario leaves the proxy running. |
-| `@remote` | 10 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
+| `@destructive` | 14 | Restarts the GLOBAL nginx-proxy (proxy cache), runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists), or replaces the host rclone (`@rclone-install`, CI only; an after hook puts it back). Every scenario leaves the proxy running. |
+| `@remote` | 12 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
 | `@le` | 11 | Let's Encrypt issuance on `*.ee4-test.rt.gw`. Locally: real LE, at most 4 certificates per full run; names contain `{RUN_ID}`, so repeated runs never hit the duplicate-certificate limit. On CI all 11 run against Pebble (`.github/behat/pebble-setup.sh`: EE's hardcoded LE host is redirected to Pebble, `{LE_ISSUER}` comes from `EE_BEHAT_LE_ISSUER`). The failed-alias rollback and the ACME cleanup on delete are regression checks for EasyEngine/site-command#505. |
 | `@le-real` | 0 | Needs the public LE service itself (rate limits, the real chain); never runs on CI. None so far: every `@le` scenario works on Pebble. |
 | `@wp` | 25 | Needs the `wp` site type (site-type-wp in the core checkout) and `ee` on PATH; slow. |
@@ -202,6 +202,7 @@ Legend: covered / partial / not covered (reason). Feature files are abbreviated:
 | partial SQL dump left in the webroot after a failed dump | not covered | needs a failing mysqldump (fault injection) |
 | invalid `no-of-backups` | covered | backup: An invalid no-of-backups keeps the backups and warns |
 | per-host remote layout, hosts sharing `rclone-path` | covered | backup: Hosts that share a remote keep their backups apart |
+| official rclone install keeps the host rclone when the download fails (snap, packaged rclone behind an older copy) | covered (CI only) | backup: A failed rclone download keeps a snap rclone; A failed rclone download puts back a packaged rclone behind an older copy |
 | restore without any backup | covered | backup: Restoring a site without backups says so |
 | files and dotfiles not in the backup | covered | backup: A restore removes files that are not in the backup, dotfiles too |
 | WP webroot files beside WordPress, symlinked uploads | covered (@wp) | backup: A WordPress backup holds the files next to WordPress; Symlinked uploads are backed up and restored without a loop |
@@ -260,7 +261,7 @@ DB and container migrations under `migrations/` (core upgrade flow), the AcmePhp
 
 ## Coverage estimate
 
-Counting the rows above as items: 149 items, 114 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
+Counting the rows above as items: 150 items, 115 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
 
 ## Known bugs left out
 
