@@ -15,11 +15,15 @@ unblock() {
 # systemd-resolved re-reads /etc/hosts at most every few seconds; wait until lookups see the change ($1: 0 blocked, 1 not).
 wait_blocked() {
 	for _ in $(seq 30); do
-		blocked=1
-		if getent ahostsv4 downloads.rclone.org | grep -q '^127\.0\.0\.1 '; then
-			blocked=0
+		addrs=$(getent ahostsv4 downloads.rclone.org | awk '{ print $1 }')
+		# A failed or empty lookup counts as neither state.
+		state=
+		if printf '%s\n' "$addrs" | grep -qx '127\.0\.0\.1'; then
+			state=0
+		elif [ -n "$addrs" ]; then
+			state=1
 		fi
-		[ "$blocked" = "$1" ] && return
+		[ "$state" = "$1" ] && return
 		sleep 1
 	done
 	exit 1
