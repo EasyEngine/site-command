@@ -306,7 +306,8 @@ Feature: Backup and restore
     And STDERR should contain "is installed by snap, and the official build could not be installed."
     And the file "/snap/bin/rclone" should exist
     When I run 'bash features/rclone-install.sh unblock-downloads'
-    And I run 'PATH=/var/tmp/bh-site-command-rclone/bin:$PATH:/snap/bin bin/ee site backup bh-site-command-154.test --list'
+    Then the command should succeed
+    When I run 'PATH=/var/tmp/bh-site-command-rclone/bin:$PATH:/snap/bin bin/ee site backup bh-site-command-154.test --list'
     Then the command should succeed
     And STDOUT should contain "Installed the official rclone"
     And the file "/snap/bin/rclone" should not exist
@@ -322,7 +323,8 @@ Feature: Backup and restore
     And STDOUT should contain "Put rclone v1.6"
     And the file "/usr/bin/rclone" should exist
     When I run 'bash features/rclone-install.sh unblock-downloads'
-    And I run 'bin/ee site backup bh-site-command-154.test --list'
+    Then the command should succeed
+    When I run 'bin/ee site backup bh-site-command-154.test --list'
     Then the command should succeed
     And STDOUT should contain "Installed the official rclone"
     And the file "/usr/local/bin/rclone" should not exist

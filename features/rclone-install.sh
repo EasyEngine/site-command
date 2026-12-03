@@ -12,6 +12,18 @@ unblock() {
 	cat "$keep.hosts" > /etc/hosts
 	rm -f "$keep.hosts"
 }
+# systemd-resolved re-reads /etc/hosts at most every few seconds; wait until lookups see the change ($1: 0 blocked, 1 not).
+wait_blocked() {
+	for _ in $(seq 30); do
+		blocked=1
+		if getent ahostsv4 downloads.rclone.org | grep -q '^127\.0\.0\.1 '; then
+			blocked=0
+		fi
+		[ "$blocked" = "$1" ] && return
+		sleep 1
+	done
+	exit 1
+}
 case $1 in
 # A snap of the current release in /snap/bin; the fake `snap` in $keep/bin removes it.
 snap)
@@ -30,8 +42,14 @@ packaged-behind-old-copy)
 	printf '#!/bin/sh\ncase "$1" in version|--version) echo "rclone v1.63.1"; exit ;; esac\nexec %s/rclone "$@"\n' "$keep" > /usr/local/bin/rclone
 	chmod 755 /usr/local/bin/rclone
 	;;
-block-downloads) echo '127.0.0.1 downloads.rclone.org # bh-site-command-rclone' >> /etc/hosts ;;
-unblock-downloads) unblock ;;
+block-downloads)
+	echo '127.0.0.1 downloads.rclone.org # bh-site-command-rclone' >> /etc/hosts
+	wait_blocked 0
+	;;
+unblock-downloads)
+	unblock
+	wait_blocked 1
+	;;
 # Only after a setup above, which created $keep.
 restore)
 	unblock
