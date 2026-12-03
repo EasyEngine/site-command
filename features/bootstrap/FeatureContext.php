@@ -516,6 +516,23 @@ class FeatureContext implements Context
 	}
 
 	/**
+	 * Puts the runner's own rclone back after a scenario replaced it (features/rclone-install.sh).
+	 *
+	 * @AfterScenario @rclone-install
+	 */
+	public function restoreRclone()
+	{
+		// The helper refuses to set anything up elsewhere, so there is nothing to put back.
+		if ( 'true' !== getenv( 'GITHUB_ACTIONS' ) ) {
+			return;
+		}
+		$run = EE::launch( 'bash ' . escapeshellarg( $this->ee_path . '/features/rclone-install.sh' ) . ' restore', false, true );
+		if ( $run->return_code ) {
+			throw new Exception( "Could not put the runner's rclone back.\n" . $this->describe( $run ) );
+		}
+	}
+
+	/**
 	 * On CI, EE's hardcoded Let's Encrypt host must point at Pebble or a blackhole (.github/behat/pebble-setup.sh), never the real service.
 	 *
 	 * @BeforeSuite

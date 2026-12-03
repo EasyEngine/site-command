@@ -2540,47 +2540,51 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->rclone_install_failed( $found, sprintf( 'Could not download the installer (%s).', trim( $fetch->stderr ) ) );
 		}
 
+		// install.sh skips the download when `rclone --version` in PATH reports the current release, as a snap usually
+		// does; an empty stub first in PATH makes it always install. Root-only dir: everything in it runs as root.
+		$stub  = EE_BACKUP_DIR . '/.rclone-stub';
+		$write = sprintf( 'mkdir -p -m 0700 %1$s && printf "#!/bin/sh\n" > %1$s/rclone && chmod 0755 %1$s/rclone', escapeshellarg( $stub ) );
+		if ( EE::launch( $write )->return_code ) {
+			unlink( $script );
+			$this->rclone_install_failed( $found, sprintf( 'Could not write %s/rclone.', $stub ) );
+		}
+
 		// install.sh unpacks the release zip with unzip.
 		$this->check_and_install( 'unzip', 'unzip' );
 
-		// install.sh downloads the release only after the package is gone; keep a copy to put back if that fails.
+		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
+		$packaged = in_array( $found['owner'], [ 'dpkg', 'rpm' ], true ) ? $found : $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH );
+		// The release is downloaded only after the package is gone; keep a copy to put back if that fails.
 		$copy = '';
-		if ( in_array( $found['owner'], [ 'dpkg', 'rpm' ], true ) ) {
+		if ( '' !== $packaged['owner'] ) {
 			$copy = tempnam( sys_get_temp_dir(), 'ee-rclone-old' );
-			if ( EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $found['path'] ), escapeshellarg( $copy ) ) )->return_code ) {
+			if ( EE::launch( sprintf( 'cp -p %s %s', escapeshellarg( $packaged['path'] ), escapeshellarg( $copy ) ) )->return_code ) {
 				unlink( $copy );
 				unlink( $script );
-				$this->rclone_install_failed( $found, sprintf( 'Could not keep a copy of %s.', $found['path'] ) );
+				$this->rclone_install_failed( $found, sprintf( 'Could not keep a copy of %s.', $packaged['path'] ) );
 			}
-		}
-
-		// `snap remove` deletes the config the snap keeps in its own home.
-		$snap_config = 'snap' === $found['owner'] && '' !== $target;
-		if ( $snap_config ) {
-			$this->copy_rclone_config( $old, $target );
-			EE::log( sprintf( 'Copied the rclone config %s to %s, where the official rclone reads it.', $old, $target ) );
-		}
-
-		// install.sh overwrites /usr/bin/rclone, which a package may own even when another rclone comes first in PATH.
-		$owners = array_filter( array_unique( [ $found['owner'], $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['owner'] ] ) );
-		foreach ( $owners as $owner ) {
-			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $owner ] )->return_code ) {
+			if ( EE::launch( self::RCLONE_PACKAGE_REMOVE[ $packaged['owner'] ] )->return_code ) {
 				unlink( $script );
-				// While the snap keeps its config, the copy would only block the re-run as an existing default config.
-				if ( $snap_config && is_file( $old ) ) {
-					unlink( $target );
-				}
-				$this->restore_packaged_rclone( $found, $copy );
-				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $owner ) );
+				$this->restore_packaged_rclone( $packaged, $copy );
+				$this->rclone_install_failed( $found, sprintf( 'Could not remove the %s rclone package.', $packaged['owner'] ) );
 			}
 		}
 
+		// A snap owns no file install.sh writes, so it stays until the official build works.
 		// Exit codes can't be trusted (3 means already up to date); the re-check below decides.
-		$install = EE::launch( sprintf( 'timeout -k 10 %d bash %s', self::RCLONE_INSTALL_TIMEOUT, escapeshellarg( $script ) ) );
+		$run     = sprintf( 'timeout -k 10 %d bash %s', self::RCLONE_INSTALL_TIMEOUT, escapeshellarg( $script ) );
+		$install = EE::launch( sprintf( 'PATH=%s${PATH:+:$PATH} %s', escapeshellarg( $stub ), $run ) );
+		$this->fs->remove( $stub );
 		unlink( $script );
 		$official_ok = '' === $this->inspect_rclone( self::RCLONE_OFFICIAL_PATH )['problem'];
-		$moved       = $official_ok && '' !== $target && ! $snap_config;
-		if ( $moved ) {
+		// With /usr/bin/rclone in place the copy is never put back.
+		if ( $official_ok && '' !== $copy ) {
+			unlink( $copy );
+			$copy = '';
+		}
+		if ( $official_ok && 'snap' === $found['owner'] ) {
+			$this->remove_snap_rclone( $found, $old, $target );
+		} elseif ( $official_ok && '' !== $target ) {
 			$this->move_rclone_config( $old, $target );
 		}
 		$after = $this->inspect_rclone();
@@ -2597,7 +2601,7 @@ DEALLOCATE PREPARE ee_stmt;
 			if ( 124 === $install->return_code ) {
 				$output = sprintf( 'the installer timed out after %d seconds', self::RCLONE_INSTALL_TIMEOUT );
 			}
-			$this->restore_packaged_rclone( $found, $copy );
+			$this->restore_packaged_rclone( $packaged, $copy );
 			$this->rclone_install_failed( $found, sprintf( 'After the installer rclone %s (%s).', $after['problem'], $output ) );
 		}
 		if ( '' !== $copy ) {
@@ -2617,6 +2621,32 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$was = '' === $found['path'] ? 'not installed' : $found['version'];
 		EE::log( sprintf( 'Installed the official rclone %s (was %s).', $after['version'], $was ?: 'an unknown version' ) );
+	}
+
+	/**
+	 * Remove a snap rclone once the official build works; its config is copied first, since `snap remove` deletes it.
+	 *
+	 * @param array  $found  inspect_rclone() result for the snap.
+	 * @param string $old    Its config file.
+	 * @param string $target Where the official rclone reads it; '' when nothing has to move.
+	 */
+	private function remove_snap_rclone( array $found, $old, $target ) {
+		// Copied, not moved: a snap that can't be removed keeps working with its own config.
+		if ( '' !== $target ) {
+			$this->copy_rclone_config( $old, $target );
+			EE::log( sprintf( 'Copied the rclone config %s to %s, where the official rclone reads it.', $old, $target ) );
+		}
+		if ( ! EE::launch( self::RCLONE_PACKAGE_REMOVE['snap'] )->return_code ) {
+			return;
+		}
+		// Still first in PATH, the snap keeps its config; the copy would only block the re-run as an existing default.
+		if ( 'snap' === $this->inspect_rclone()['owner'] ) {
+			if ( '' !== $target ) {
+				unlink( $target );
+			}
+			$this->rclone_install_failed( $found, 'Could not remove the snap rclone package.' );
+		}
+		EE::warning( 'Could not remove the snap rclone. Remove it with `snap remove rclone`.' );
 	}
 
 	/**
