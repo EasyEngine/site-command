@@ -13,7 +13,8 @@ use function EE\Utils\get_flag_value;
 /**
  * `ee site php-compat`: runs the compat-scanner image against a site's code and prints its verdict or estimate.
  *
- * Output goes through `echo` only: EE::exec(), EE::launch() and EE::log() would put findings into ee.log.
+ * Results go to stdout through `echo`, progress to stderr through fwrite(); never EE::exec(), EE::launch() or EE::log(), which would put
+ * findings into ee.log.
  */
 class Site_PHP_Compat {
 
@@ -35,6 +36,8 @@ class Site_PHP_Compat {
 	const CONTRACT       = '2';
 	// How long --cancel and delete wait for a stopped check to let go of the site lock; a request twice as old has no --cancel waiting.
 	const CANCEL_WAIT = 60;
+	// `docker rm -f` of a container that is gone, or that another process (a --cancel, a check's cleanup) is removing right now.
+	const RM_GONE = '/no such container|removal of container .* is already in progress/i';
 	const STDOUT_MAX     = 1048576;
 	const STDERR_MAX     = 65536;
 	const REPORT_MAX     = 134217728;
@@ -139,6 +142,9 @@ class Site_PHP_Compat {
 
 	/** The nginx container's conf directory, where config/nginx/ is mounted and a relative include resolves. */
 	const NGINX_CONF = '/usr/local/openresty/nginx/conf';
+
+	/** Files of the nginx image's conf directory, which EE's macOS layout doesn't have on the host: no root, pool or PHP_VALUE. */
+	const NGINX_IMAGE_FILES = [ 'fastcgi_params', 'fastcgi.conf', 'mime.types', 'scgi_params', 'uwsgi_params' ];
 
 	/** php-fpm.conf's include of EE's images: relative before PHP 8.6, absolute from 8.6. */
 	const FPM_INCLUDES = [ 'etc/php-fpm.d/*.conf', '/usr/local/etc/php-fpm.d/*.conf' ];
@@ -287,6 +293,15 @@ class Site_PHP_Compat {
 	/** @var bool Set during cleanup(), so a second signal can't interrupt it. */
 	protected $cleaning = false;
 
+	/** @var bool Whether a person reads the output (table format): they see the steps of a long run. */
+	protected $announce = false;
+
+	/** @var float|null When the scan container started, while a terminal shows its progress line. */
+	protected $progress_since;
+
+	/** @var string|null How long the implicit estimate says the check takes, for the progress line. */
+	protected $expected;
+
 	/** @var bool Whether the shutdown cleanup is registered. */
 	private $cleanup_registered = false;
 
@@ -365,7 +380,8 @@ class Site_PHP_Compat {
 		} else {
 			EE::debug( sprintf( 'php-compat: site %s, PHP %s, %s', $this->site, $this->target, $this->estimate ? 'estimate' : "scan, timeout $timeout s" ) );
 		}
-		$started = microtime( true );
+		$started        = microtime( true );
+		$this->announce = 'table' === $format;
 
 		try {
 			if ( $this->cancel ) {
@@ -487,7 +503,13 @@ class Site_PHP_Compat {
 			return $started;
 		}
 		list( $image, $code ) = $started;
-		$out                  = $this->make_temp_dir();
+		if ( $this->announce ) {
+			$early = $this->estimate_first( $site_data, $image, $code );
+			if ( null !== $early ) {
+				return $early;
+			}
+		}
+		$out = $this->make_temp_dir();
 		if ( null === $out ) {
 			return $this->doc( 'tool_error', 'could not create the temporary directory' );
 		}
@@ -501,7 +523,12 @@ class Site_PHP_Compat {
 		// From here until cleanup() confirms it is gone, /out may be in use by this container.
 		$name                   = $this->container_name();
 		$this->active_container = $name;
+		// phpcs:ignore PHPCompatibility.PHP.NewFunctions.stream_isattyFound -- PHP 7.2+; EE needs 7.4.
+		$this->progress_since   = $this->announce && stream_isatty( STDERR ) ? microtime( true ) : null;
 		$run                    = $this->docker( $this->docker_run_args( 'scan', $image, $site_data, $code, $out, $timeout ), $timeout + self::PROCESS_MARGIN, true );
+		if ( $this->announce ) {
+			self::say( '' );
+		}
 		if ( $run['timed_out'] ) {
 			return $this->doc( 'tool_error', "timed out after $timeout s" . self::TIMEOUT_HINT );
 		}
@@ -635,12 +662,68 @@ class Site_PHP_Compat {
 		if ( $this->cancel_requested() ) {
 			return $this->cancelled();
 		}
+
+		return $this->estimate( $site_data, $image, $code );
+	}
+
+	/**
+	 * Before a table check: say how long it should take, so a long check doesn't look stuck. Under the check's own site lock.
+	 *
+	 * @param object $site_data Site record.
+	 * @param string $image     Scanner image with its tag.
+	 * @param string $code      Real path of the site's code.
+	 *
+	 * @return array|null The no_code_found or cancelled result, or null to go on with the check.
+	 */
+	protected function estimate_first( $site_data, $image, $code ) {
+		$site   = $this->site;
+		$target = $this->target;
+		self::say( "Estimating how long the check of $site for PHP $target will take. This can take a minute or two." );
+		$started = microtime( true );
+		$result  = $this->estimate( $site_data, $image, $code );
+		// A cancelled estimate reads as a failed one.
+		if ( $this->cancel_requested() ) {
+			return $this->cancelled();
+		}
+		$doc = $result['doc'];
+		$this->log_result( $doc, microtime( true ) - $started, true );
+		// The estimate lists the files as the check does.
+		if ( 'no_code_found' === $doc['status'] ) {
+			return $result;
+		}
+		// With only this check's own entries to report there is nothing to time.
+		if ( 'ok' === $doc['status'] && $doc['php_files'] > 0 ) {
+			$this->expected = self::duration( $doc['estimated_seconds'], $doc['estimated_seconds_low'], $doc['estimated_seconds_high'] );
+			$files          = self::count_of( $doc['php_files'], 'PHP file', true );
+			$components     = self::count_of( $doc['components'], 'component', true );
+			self::say( "It should take {$this->expected}: $files, " . self::size( $doc['php_bytes'] ) . ", $components." );
+		} elseif ( 'ok' !== $doc['status'] ) {
+			self::say( "Couldn't estimate how long it will take (" . self::clean( $doc['detail'] ) . '); checking anyway.' );
+		}
+		self::say( "Checking $site for PHP $target. To stop it, run: ee site php-compat $site --cancel" );
+
+		return null;
+	}
+
+	/**
+	 * Run the estimate container on what start() prepared.
+	 *
+	 * @param object $site_data Site record.
+	 * @param string $image     Scanner image with its tag.
+	 * @param string $code      Real path of the site's code.
+	 *
+	 * @return array 'doc' (estimate to print) and 'report' (always null).
+	 */
+	protected function estimate( $site_data, $image, $code ) {
 		// The client ignores signals (no --sig-proxy) and a timeout stops only the client: cleanup() removes the container by label.
 		$this->estimate_label = bin2hex( random_bytes( 8 ) );
 		$run                  = $this->docker( $this->docker_run_args( 'estimate', $image, $site_data, $code ), self::ESTIMATE_TIMEOUT + self::PROCESS_MARGIN, true );
 		if ( null !== $run['code'] ) {
 			// Ended on its own: --rm removed it.
 			$this->estimate_label = null;
+		} elseif ( ! $this->cancel_requested() ) {
+			// A check may follow: it shouldn't share the CPU with an estimate still running. A cancel leaves this to cleanup().
+			$this->remove_estimate_container();
 		}
 		if ( $run['timed_out'] ) {
 			return $this->doc( 'tool_error', 'timed out after ' . self::ESTIMATE_TIMEOUT . ' s' );
@@ -782,6 +865,14 @@ class Site_PHP_Compat {
 			$this->scan_path = '/var/www/' . $this->wordpress_hint( $code, $rel );
 		}
 		$this->old_releases_served = '' !== $this->served && $sure && self::release_layout_in( $code, (string) self::www_rel( $this->served ) );
+		list( $short_open_tag, $locked ) = $this->short_open_tag();
+		$pools = self::names( array_keys( $this->site_pools() ) ) . ' (nginx passes PHP to: ' . self::names( array_unique( $this->fastcgi ) ) . ')';
+		$tag   = var_export( $short_open_tag, true ) . ( $locked ? ', locked' : '' );
+		$first = self::names( $this->require ) . '; include_path entries: ' . count( $this->include_paths );
+		$other = count( array_unique( $this->settings ) );
+		EE::debug( "php-compat: FPM pools that may serve the site: $pools; short_open_tag $tag; files PHP loads first: $first; not followed: $other." );
+		$served = var_export( $this->old_releases_served, true );
+		EE::debug( "php-compat: path sent to the scanner (on a wp site, where WordPress probably is): {$this->scan_path}; old releases served: $served." );
 		if ( $this->settings ) {
 			$this->ee_entries[] = [ 'PHP settings', 'PHP settings this check can\'t follow: ' . implode( '; ', array_unique( $this->settings ) ) ];
 		}
@@ -1297,9 +1388,7 @@ class Site_PHP_Compat {
 		$settings = self::php_settings( $text, 'ini' );
 		// A variable where a key can stand, or text PCRE fails on, may hold any setting.
 		if ( null === $settings || preg_match( '/^[^=\n]*\$/m', $text ) ) {
-			$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
-			$this->short_open_tag['section'] = true;
-			$this->include_paths[]           = '$';
+			$this->unknown_php_value();
 		}
 		foreach ( (array) $settings as list( $key, $value, $quoted ) ) {
 			if ( 'short_open_tag' !== $key ) {
@@ -1309,6 +1398,15 @@ class Site_PHP_Compat {
 				$this->short_open_tag['section'] = true;
 			}
 		}
+	}
+
+	/**
+	 * A PHP_VALUE this check can't read may turn short tags on, prepend a file or set include_path.
+	 */
+	protected function unknown_php_value() {
+		$this->settings[]                = 'a PHP_VALUE this check can\'t read in the nginx config';
+		$this->short_open_tag['section'] = true;
+		$this->include_paths[]           = '$';
 	}
 
 	/**
@@ -1351,10 +1449,37 @@ class Site_PHP_Compat {
 			return [ true, true ];
 		}
 		// FPM's ini files with no value: PHP's own default, on.
-		$fpm   = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
-		$base  = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
+		$fpm  = array_key_exists( 'fpm', $tags ) ? $tags['fpm'] : true;
+		$base = array_key_exists( 'cmd', $tags ) ? $tags['cmd'] : $fpm;
+		$each = [];
+		foreach ( $this->site_pools() as $pool ) {
+			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
+			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
+		}
+		$each = $each ?: [ [ $base, false ] ];
+		// Checked before array_unique(), which takes null for false.
+		$unknown = in_array( null, array_column( $each, 0 ), true );
+		$each    = array_unique( $each, SORT_REGULAR );
+
+		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
+		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
+	}
+
+	/**
+	 * @param string[] $items Names for a debug line.
+	 *
+	 * @return string Them cleaned and comma-separated, or none.
+	 */
+	protected static function names( array $items ) {
+		return $items ? implode( ', ', array_map( [ __CLASS__, 'clean' ], $items ) ) : 'none';
+	}
+
+	/**
+	 * @return array[] The FPM pools that may serve the site, by name.
+	 */
+	protected function site_pools() {
 		$pools = array_filter(
-			$tags['pools'],
+			$this->short_open_tag['pools'],
 			function ( $name ) {
 				return ! in_array( strtolower( $name ), [ '', 'global' ], true );
 			},
@@ -1366,22 +1491,9 @@ class Site_PHP_Compat {
 				return in_array( self::listen_key( $pool['listen'] ?? '' ), $this->fastcgi, true );
 			}
 		);
-		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
-		if ( ! $site || preg_grep( '/\$/', $this->fastcgi ) ) {
-			$site = $pools;
-		}
-		$each = [];
-		foreach ( $site as $pool ) {
-			$value  = array_key_exists( 'value', $pool ) ? $pool['value'] : $base;
-			$each[] = array_key_exists( 'admin', $pool ) ? [ $pool['admin'], true ] : [ $value, false ];
-		}
-		$each = $each ?: [ [ $base, false ] ];
-		// Checked before array_unique(), which takes null for false.
-		$unknown = in_array( null, array_column( $each, 0 ), true );
-		$each    = array_unique( $each, SORT_REGULAR );
 
-		// The site's pools differing, a `${VAR}`, or a [PATH=]/[HOST=] section turning it on: on everywhere, so no short-tag code goes unchecked.
-		return 1 === count( $each ) && ! $unknown && ! $tags['section'] ? reset( $each ) : [ true, true ];
+		// With a variable address, or no pool on nginx's addresses, any pool may serve the site.
+		return ! $site || preg_grep( '/\$/', $this->fastcgi ) ? $pools : $site;
 	}
 
 	/**
@@ -1467,40 +1579,134 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Sets COMPAT_SERVED from config/nginx/, read as nginx parses it: the one literal root under /var/www, else the record's,
+	 * Sets COMPAT_SERVED from the files nginx loads from config/nginx/: the one literal root under /var/www, else the record's,
 	 * or none when the record isn't a served root, config/nginx/ or an include_path names a releases/ folder, config/nginx/
 	 * includes a file outside it, or a root, PHP script path or include_path can lead PHP out of the path sent's `current`.
 	 *
 	 * @param object $site_data Site record.
 	 *
-	 * @return array [ scan path hint (main.conf's first root, or the record's public directory), whether nginx was read for sure ]
+	 * @return array [ scan path hint (the first root read, or the record's public directory), whether nginx was read for sure ]
 	 */
 	protected function read_nginx_roots( $site_data ) {
 		$this->fastcgi = [];
 
-		$roots     = [];
-		$params    = [];
-		$first     = null;
-		$releases  = false;
-		$paths     = [];
-		$dir       = $site_data->site_fs_path . '/config/nginx';
-		$files     = self::files_under( $dir, $outside );
-		$mounts    = $this->nginx_mounts( $dir );
-		$sure      = ! $outside;
-		$main_conf = realpath( "$dir/conf.d/main.conf" );
-		foreach ( $files as $file ) {
-			$main = $main_conf === $file;
-			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
+		list( $roots, $params, $first, $releases, $paths, $read, $where ) = $this->read_nginx_files( $site_data->site_fs_path . '/config/nginx' );
+		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
+		if ( ! $roots ) {
+			$where = $where ?? 'no root under /var/www';
+		} elseif ( null === $served ) {
+			$where = $where ?? 'a second root at ' . array_values( $roots )[1];
+		}
+		foreach ( $params as list( $path, $at ) ) {
+			if ( null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) ) ) {
 				continue;
 			}
-			$read = self::nginx_file(
+			$where = $where ?? $at;
+		}
+
+		$db   = self::container_path( (string) $site_data->site_container_fs_path );
+		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
+		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
+		$sure = null === $where;
+		if ( ! $sure ) {
+			// An unsure read may have missed where nginx passes PHP: then every pool counts.
+			$this->fastcgi = [];
+		}
+		foreach ( $this->include_paths as $entry ) {
+			$releases = $releases || self::into_releases( $entry );
+			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
+		}
+		$this->served = $sure ? $served : $db;
+		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
+		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
+		if ( $none ) {
+			$this->served = '';
+		}
+		$how   = $sure ? 'read for sure' : "not sure ($where)";
+		$found = self::names( $read ) . '; roots under /var/www: ' . self::names( array_keys( $roots ) );
+		EE::debug( "php-compat: nginx files read: $found; $how; COMPAT_SERVED '" . self::clean( $this->served ) . "'." );
+		$unsure = "Couldn't read config/nginx/ of {$this->site} for sure ($where)";
+		if ( $none && $sure ) {
+			EE::warning( "The nginx or PHP config of {$this->site} has a path that can lead into another release, so every release is checked." );
+		} elseif ( $none ) {
+			EE::warning( "$unsure, so every release is checked." );
+		} elseif ( ! $sure ) {
+			EE::warning( "$unsure, so the site record's $db is taken as the directory nginx serves." );
+		} elseif ( $hint !== $db ) {
+			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
+		}
+
+		return [ $hint, $sure ];
+	}
+
+	/**
+	 * Reads the files nginx loads from config/nginx/, from nginx.conf along its includes.
+	 *
+	 * @param string $dir The site's config/nginx/.
+	 *
+	 * @return array [ roots under /var/www => where first, [ PHP script path, where ], the first root read, whether a
+	 *               path names a releases/ folder or an include a file from elsewhere, [ path, live_prefix() ], files read,
+	 *               where the read first stopped being sure or null ]
+	 */
+	protected function read_nginx_files( $dir ) {
+		$roots    = [];
+		$params   = [];
+		$first    = null;
+		$paths    = [];
+		$read     = [];
+		$base     = (string) realpath( $dir );
+		$mounts   = $this->nginx_mounts( $dir );
+		// On macOS EE mounts only main.conf, which the image's nginx.conf includes.
+		$name = file_exists( "$dir/nginx.conf" ) || is_link( "$dir/nginx.conf" ) ? 'nginx.conf' : 'conf.d/main.conf';
+		$todo  = [];
+		$where = null;
+		$image = 'nginx.conf' === $name ? [] : self::NGINX_IMAGE_FILES;
+		if ( $image ) {
+			// The image's own nginx.conf, unless a mount puts another one in its place.
+			$why   = self::included( 'nginx.conf', $dir, $base, $mounts, [ 'nginx.conf' ] )[1];
+			$where = null === $why ? null : "nginx.conf: $why";
+		}
+		if ( file_exists( "$dir/$name" ) || is_link( "$dir/$name" ) ) {
+			list( $todo, $why ) = self::included( $name, $dir, $base, $mounts );
+			$where              = $where ?? ( null === $why ? null : "$name: $why" );
+		}
+		if ( null !== $where && ! $todo ) {
+			// Read main.conf anyway, so its PHP_VALUE still counts.
+			$todo = self::included( 'conf.d/main.conf', $dir, $base, $mounts )[0];
+		}
+		$releases = null !== $where;
+		if ( $releases ) {
+			$this->unknown_php_value();
+		}
+		while ( $todo ) {
+			$file = array_shift( $todo );
+			if ( false === $file || isset( $read[ $file ] ) ) {
+				continue;
+			}
+			$rel           = self::clean( substr( $file, strlen( $base ) + 1 ) );
+			$read[ $file ] = $rel;
+			if ( 'admin-tools.conf' === basename( $file ) && self::is_ee_admin_tools( $file ) ) {
+				$read[ $file ] = "$rel (EE's own, not judged)";
+				continue;
+			}
+			$ok = self::nginx_file(
 				$file,
-				function ( $name, array $args, $plain ) use ( &$roots, &$params, &$sure, &$first, &$releases, &$paths, $main, $dir, $files, $mounts ) {
+				function ( $name, array $args, $plain, $line ) use (
+					&$roots, &$params, &$where, &$first, &$releases, &$paths, &$todo, $rel, $dir, $base, $mounts, $image
+				) {
+					$at = "$rel line $line";
 					foreach ( $args as $arg ) {
 						$releases = $releases || self::into_releases( $arg );
 					}
-					// A file outside config/nginx/ isn't read here, and may route PHP into any release.
-					$releases = $releases || ( 'include' === $name && isset( $args[0] ) && self::outside_nginx_conf( $args[0], $dir, $files, $mounts ) );
+					list( $found, $why ) = 'include' === $name && isset( $args[0] ) ? self::included( $args[0], $dir, $base, $mounts, $image ) : [ [], null ];
+					$todo                = array_merge( $todo, $found );
+					if ( null !== $why ) {
+						// nginx may load a file this read doesn't see, which may route PHP into any release or set a PHP_VALUE.
+						$this->unknown_php_value();
+						$releases = true;
+						$where    = $where ?? "$at: $why";
+						EE::debug( "php-compat: $at includes " . self::clean( $args[0] ) . ": $why." );
+					}
 					$path = self::path_of( $name, $args );
 					if ( null !== $path ) {
 						$paths[] = [ $path, self::live_prefix( $path ) ];
@@ -1515,14 +1721,14 @@ class Site_PHP_Compat {
 					if ( 'fastcgi_param' === $name && isset( $args[1] ) && in_array( $args[0], [ 'SCRIPT_FILENAME', 'DOCUMENT_ROOT' ], true ) ) {
 						// nginx's own root variables keep PHP under the root; anything else may name a file elsewhere.
 						if ( ! preg_match( self::NGINX_ROOT_VARS, $args[1] ) ) {
-							$params[] = self::container_path( $args[1] );
+							$params[] = [ self::container_path( $args[1] ), $at ];
 						}
 						return;
 					}
 					// The Lua module reads these blocks itself, not as nginx directives.
 					$lua = '_by_lua_block' === substr( $name, -13 );
 					if ( $lua || ( ( 'root' === $name || 'alias' === $name ) && ( ! $plain || 1 !== count( $args ) ) ) ) {
-						$sure = false;
+						$where = $where ?? $at;
 						return;
 					}
 					if ( 'root' !== $name && 'alias' !== $name ) {
@@ -1532,49 +1738,23 @@ class Site_PHP_Compat {
 					$in_www = null !== self::www_rel( $path );
 					// The scanner refuses a control character.
 					if ( self::odd_path( $path ) || ( $in_www && ( 'alias' === $name || preg_match( '/[' . self::CONTROL_CHARS . ']/', $path ) ) ) ) {
-						$sure = false;
+						$where = $where ?? $at;
 					} elseif ( $in_www ) {
-						$roots[ $path ] = true;
-						$first          = $main && null === $first ? $path : $first;
+						$roots[ $path ] = $roots[ $path ] ?? $at;
+						$first          = $first ?? $path;
 					}
-				}
+				},
+				$line
 			);
-			$sure = $sure && $read;
-		}
-		$served = 1 === count( $roots ) ? (string) key( $roots ) : null;
-		foreach ( $params as $path ) {
-			$sure = $sure && null !== $served && ! self::odd_path( $path ) && ( $path === $served || 0 === strpos( $path, "$served/" ) );
-		}
-
-		$db   = self::container_path( (string) $site_data->site_container_fs_path );
-		$db   = '/var/www' === $db ? '/var/www/htdocs' : $db;
-		$hint = null !== $first && preg_match( self::ROOT_PATTERN, $first ) ? $first : $db;
-		$sure = $sure && null !== $served;
-		if ( ! $sure ) {
-			// An unsure read may have missed where nginx passes PHP: then every pool counts.
-			$this->fastcgi = [];
-		}
-		foreach ( $this->include_paths as $entry ) {
-			$releases = $releases || self::into_releases( $entry );
-			$paths[]  = [ $entry, self::include_prefix( $entry ) ];
-		}
-		$this->served = $sure ? $served : $db;
-		// A release PHP runs code from by a literal path (root, SCRIPT_FILENAME, PHP_VALUE prepend, include_path) would be left out as old.
-		$none = $releases || $this->leaves_live( $paths, $this->served ) || ( ! $sure && ! preg_match( self::ROOT_PATTERN, $db ) );
-		if ( $none ) {
-			$this->served = '';
-			$why          = "Couldn't read config/nginx/ of {$this->site} for sure";
-			if ( $sure ) {
-				$why = "The nginx or PHP config of {$this->site} has a path that can lead into another release";
+			if ( ! $ok ) {
+				// The rest of the file may include one, or set a PHP_VALUE, this read doesn't see.
+				$this->unknown_php_value();
+				$releases = true;
+				$where    = $where ?? ( $line ? "$rel line $line" : $rel );
 			}
-			EE::warning( "$why, so every release is checked." );
-		} elseif ( ! $sure ) {
-			EE::warning( "Couldn't read config/nginx/ of {$this->site} for sure, so the site record's $db is taken as the directory nginx serves." );
-		} elseif ( $hint !== $db ) {
-			EE::warning( "EE's record of {$this->site} has $db as its public directory, but nginx serves $hint. Checking what nginx serves." );
 		}
 
-		return [ $hint, $sure ];
+		return [ $roots, $params, $first, $releases, $paths, $read, $where ];
 	}
 
 	/**
@@ -1689,31 +1869,70 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * @param string   $file   An nginx include's argument.
-	 * @param string   $dir    The site's config/nginx/.
-	 * @param string[] $files  files_under( $dir ).
-	 * @param string[] $mounts nginx_mounts( $dir ).
+	 * @param string        $file   An nginx include's argument.
+	 * @param string        $dir    The site's config/nginx/.
+	 * @param string        $base   Its real path.
+	 * @param string[]|null $mounts nginx_mounts( $dir ).
+	 * @param string[]      $image  Files that may be missing here because nginx reads the image's own.
 	 *
-	 * @return bool Whether it can name a file that isn't read from config/nginx/.
+	 * @return array [ real paths of the files it matches under config/nginx/, in nginx's order; null, or why nginx may load a
+	 *               file this read doesn't see ]
 	 */
-	protected static function outside_nginx_conf( $file, $dir, array $files, array $mounts ) {
+	protected static function included( $file, $dir, $base, $mounts, array $image = [] ) {
+		// nginx ends the path at a NUL; PHP's file functions refuse it.
+		if ( false !== strpos( $file, "\0" ) ) {
+			return [ [], 'a NUL byte in the path' ];
+		}
 		$path = 0 === strpos( $file, '/' ) ? $file : self::NGINX_CONF . "/$file";
 		$path = preg_replace( '#/\.(?=/|$)#', '', self::container_path( $path ) );
-		if ( preg_match( '#(?:^|/)\.\.(?:/|$)#', $path ) || 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
-			return true;
+		if ( 0 !== strpos( $path, self::NGINX_CONF . '/' ) ) {
+			return [ [], 'a file outside config/nginx/' ];
 		}
-		// nginx globs with * ? [, and a missing plain include fails `nginx -t` unless a mount brings it in.
-		$literal = preg_replace( '/[*?[].*/s', '', $path );
-		if ( $literal === $path && ! in_array( realpath( $dir . substr( $path, strlen( self::NGINX_CONF ) ) ), $files, true ) ) {
-			return true;
+		$why  = null === $mounts ? "the nginx container's mounts are unknown" : null;
+		$glob = false !== strpbrk( $path, '*?[' );
+		// The container resolves `..` and a pattern in a directory name through its own links and mounts.
+		if ( preg_match( '#/\.\.(?:/|$)#', $path ) || false !== strpbrk( dirname( $path ), '*?[\\' ) ) {
+			$why = 'a .. or a pattern in a directory name';
 		}
-		foreach ( $mounts as $dst ) {
+		// glob(3) unescapes a backslash, so the literal part ends there too.
+		$literal = $glob ? preg_replace( '/[*?[\\\\].*/s', '', $path ) : $path;
+		foreach ( (array) $mounts as $dst ) {
 			if ( 0 === strpos( "$dst/", $literal ) || 0 === strpos( $literal, "$dst/" ) ) {
-				return true;
+				$why = 'a mount of the nginx container over it';
+			}
+		}
+		$host = $dir . substr( $path, strlen( self::NGINX_CONF ) );
+		// glob(3) as nginx calls it: sorted, `*` skips dotfiles, no match loads nothing.
+		$matches = $glob ? glob( $host ) : [ $host ];
+		$parent = $base;
+		if ( $glob ) {
+			// The glob's directory, or the nearest one that exists: a link there resolves in the nginx container.
+			$parent = $dir . substr( dirname( "{$literal}x" ), strlen( self::NGINX_CONF ) );
+			while ( ! file_exists( $parent ) && ! is_link( $parent ) ) {
+				$parent = dirname( $parent );
+			}
+			$parent = realpath( $parent );
+		}
+		if ( false === $matches || ( $base !== $parent && 0 !== strpos( "$parent/", "$base/" ) ) ) {
+			$why = 'a link out of config/nginx/';
+		}
+		if ( ! $glob && ! file_exists( $host ) && ! is_link( $host ) ) {
+			$stock = null === $why && in_array( substr( $path, strlen( self::NGINX_CONF ) + 1 ), $image, true );
+			// Else nginx -t fails on it unless a mount brings it in.
+			return [ [], $stock ? null : $why ?? 'a missing file' ];
+		}
+		$files = [];
+		foreach ( (array) $matches as $match ) {
+			$real = realpath( $match );
+			// The link resolves in the nginx container, to a file this host doesn't have.
+			if ( false === $real || 0 !== strpos( $real, "$base/" ) ) {
+				$why = 'a link out of config/nginx/';
+			} else {
+				$files[] = $real;
 			}
 		}
 
-		return false;
+		return [ $files, $why ];
 	}
 
 	/**
@@ -1721,11 +1940,13 @@ class Site_PHP_Compat {
 	 *
 	 * @param string $dir The site's config/nginx/.
 	 *
-	 * @return string[] Destinations of the nginx container's mounts, except where one brings in the same place in $dir.
+	 * @return string[]|null Destinations of the nginx container's mounts, except where one brings in the same place in $dir;
+	 *                       null when they are unknown.
 	 */
 	protected function nginx_mounts( $dir ) {
 		$site    = 'label=io.easyengine.site=' . $this->site;
-		$ps      = $this->docker( [ 'docker', 'ps', '-q', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
+		// A stopped container gets the same mounts when it starts.
+		$ps      = $this->docker( [ 'docker', 'ps', '-aq', '--no-trunc', '--filter', $site, '--filter', 'label=com.docker.compose.service=nginx' ], 60 );
 		$ids     = preg_split( '/\s+/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY );
 		$inspect = $ids ? $this->docker( array_merge( [ 'docker', 'inspect', '--format', '{{json .Mounts}}' ], $ids ), 60 ) : $ps;
 		$lists   = [];
@@ -1734,7 +1955,7 @@ class Site_PHP_Compat {
 		}
 		if ( 0 !== $ps['code'] || count( $lists ) !== count( $ids ) || in_array( null, $lists, true ) ) {
 			// Unknown mounts may hold any file nginx includes.
-			return [ self::NGINX_CONF ];
+			return null;
 		}
 		$dsts = [];
 		foreach ( $lists as $mounts ) {
@@ -1760,23 +1981,29 @@ class Site_PHP_Compat {
 	}
 
 	/**
-	 * Calls $directive( name, args, plain ) for each directive and block of an nginx file, as nginx_directives() reads it.
+	 * Calls $directive( name, args, plain, line ) for each directive and block of an nginx file, as nginx_directives() reads it.
 	 *
 	 * @param string   $path      File.
 	 * @param callable $directive Called per directive.
+	 * @param int      $line      Set to the line nginx would refuse, or the last line read.
 	 *
 	 * @return bool Whether the whole file was read and nginx would accept its syntax.
 	 */
-	protected static function nginx_file( $path, callable $directive ) {
+	protected static function nginx_file( $path, callable $directive, &$line = 0 ) {
 		$state = [];
 		$ok    = true;
+		$line  = 0;
 		$read  = self::each_line(
 			$path,
-			function ( $line ) use ( &$state, &$ok, $directive ) {
-				$found = $ok && null !== $line ? self::nginx_directives( "$line\n", $state ) : null;
+			function ( $text ) use ( &$state, &$ok, &$line, $directive ) {
+				if ( ! $ok ) {
+					return;
+				}
+				++$line;
+				$found = null === $text ? null : self::nginx_directives( "$text\n", $state );
 				$ok    = null !== $found;
 				foreach ( (array) $found as list( $name, $args, $plain ) ) {
-					$directive( $name, $args, $plain );
+					$directive( $name, $args, $plain, $line );
 				}
 			}
 		);
@@ -1920,44 +2147,6 @@ class Site_PHP_Compat {
 		$names = is_dir( $dir ) ? scandir( $dir ) : false;
 
 		return false === $names ? [] : array_values( array_diff( $names, [ '.', '..' ] ) );
-	}
-
-	/**
-	 * @param string $dir     Directory.
-	 * @param bool   $outside Set when a link below it leads out of it; that target is the nginx container's, not the host's.
-	 *
-	 * @return string[] Real paths of the regular files below it, links inside it followed, each directory once.
-	 */
-	protected static function files_under( $dir, &$outside = false ) {
-		$base    = realpath( $dir );
-		$files   = [];
-		$todo    = false === $base ? [] : [ $base ];
-		$seen    = [];
-		$outside = false;
-		while ( $todo ) {
-			$current = array_pop( $todo );
-			foreach ( self::entries( $current ) as $name ) {
-				$real = realpath( "$current/$name" );
-				if ( false === $real ) {
-					// A dangling link usually leads into the nginx container: not the host's, so not sure either.
-					$outside = $outside || is_link( "$current/$name" );
-					continue;
-				}
-				if ( isset( $seen[ $real ] ) ) {
-					continue;
-				}
-				$seen[ $real ] = true;
-				if ( $real !== $base && 0 !== strpos( $real, "$base/" ) ) {
-					$outside = true;
-				} elseif ( is_dir( $real ) ) {
-					$todo[] = $real;
-				} elseif ( is_file( $real ) ) {
-					$files[] = $real;
-				}
-			}
-		}
-
-		return $files;
 	}
 
 	/**
@@ -2168,8 +2357,7 @@ class Site_PHP_Compat {
 		foreach ( preg_split( '/\n/', trim( $ps['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
 			list( $id, $state ) = explode( ' ', "$line ", 2 );
 			$rm                 = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
-			// --rm may have removed it in the meantime.
-			if ( 0 !== $rm['code'] && ! preg_match( '/no such container/i', $rm['stderr'] ) ) {
+			if ( 0 !== $rm['code'] && ! preg_match( self::RM_GONE, $rm['stderr'] ) ) {
 				return 'could not remove the estimate container ' . self::clean( $id );
 			}
 			$running = $running || 'running' === trim( $state );
@@ -2661,6 +2849,9 @@ class Site_PHP_Compat {
 		$mismatch = "the scanner image doesn't match this EasyEngine; run `docker pull $image` and try again";
 		$timeout  = null === $contract ? self::PULL_TIMEOUT : self::REPULL_TIMEOUT;
 		EE::debug( "Pulling $image." );
+		if ( $this->announce ) {
+			self::say( 'Getting the ' . self::IMAGE . ' image. This can take a few minutes.' );
+		}
 		$pull = $this->docker( [ 'docker', 'pull', '--quiet', $image ], $timeout, true );
 		if ( 0 !== $pull['code'] || $pull['timed_out'] ) {
 			$why = $pull['timed_out'] ? "timed out after $timeout s" : self::first_line( $pull['stderr'] );
@@ -2940,6 +3131,8 @@ class Site_PHP_Compat {
 	protected function docker( array $argv, $timeout, $bounded = false ) {
 		EE::debug( 'COMMAND: ' . implode( ' ', array_map( 'escapeshellarg', $argv ) ) );
 		$run = $this->run_process( $argv, $timeout, $bounded );
+		// Before the debug line, which would land on the progress line.
+		$this->end_progress();
 		EE::debug( 'RETURN CODE: ' . var_export( $run['code'], true ) );
 
 		return $run;
@@ -2993,6 +3186,9 @@ class Site_PHP_Compat {
 
 					return $result;
 				}
+				if ( null !== $this->progress_since && 0 === $tick % 50 ) {
+					$this->show_progress();
+				}
 				$process->checkTimeout();
 				if ( $bounded && $result['overflow'] ) {
 					$process->stop( 0 );
@@ -3012,6 +3208,43 @@ class Site_PHP_Compat {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Rewrite the terminal's last line with the time the check has run, and how long it should take.
+	 */
+	protected function show_progress() {
+		$line = 'Checking: ' . self::clock( microtime( true ) - $this->progress_since ) . ' elapsed';
+		if ( null !== $this->expected ) {
+			$line .= " of {$this->expected}";
+		}
+		self::say( "\r$line\033[K", '' );
+	}
+
+	/**
+	 * @return string "45s", "12m 05s", "1h 02m 05s".
+	 */
+	protected static function clock( $seconds ) {
+		$s = (int) $seconds;
+		if ( $s < 60 ) {
+			return "{$s}s";
+		}
+		if ( $s < 3600 ) {
+			return sprintf( '%dm %02ds', intdiv( $s, 60 ), $s % 60 );
+		}
+
+		return sprintf( '%dh %02dm %02ds', intdiv( $s, 3600 ), intdiv( $s, 60 ) % 60, $s % 60 );
+	}
+
+	/**
+	 * Print a progress line on stderr, so stdout holds only the result. Not echo: PHP stops at an echo to a terminal that is gone,
+	 * and a check outlives its terminal.
+	 *
+	 * @param string $text Text.
+	 * @param string $end  Line end.
+	 */
+	protected static function say( $text, $end = "\n" ) {
+		@fwrite( STDERR, $text . $end ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- nobody may read it any more.
 	}
 
 	/**
@@ -3478,6 +3711,10 @@ class Site_PHP_Compat {
 		}
 		$this->phar_named_by = $report['phar_named_by'];
 		$this->old_releases  = $report['excluded_old_releases'];
+		$live                = null === $this->wordpress ? 'none' : self::clean( $this->wordpress['dir'] . ' ' . $this->wordpress['version'] );
+		$others              = count( $this->other_installs );
+		$old                 = count( $this->old_releases );
+		EE::debug( "php-compat: the scanner's live WordPress: $live; other installs judged by version: $others; old releases left out: $old." );
 	}
 
 	/**
@@ -4170,17 +4407,22 @@ class Site_PHP_Compat {
 	/**
 	 * Command, target, duration, verdict and counts only; findings and details never reach ee.log.
 	 *
-	 * @param array $doc     Printed document.
-	 * @param float $elapsed Seconds.
+	 * @param array $doc      Printed document.
+	 * @param float $elapsed  Seconds.
+	 * @param bool  $estimate The estimate a table check runs first.
 	 */
-	protected function log_result( array $doc, $elapsed ) {
+	protected function log_result( array $doc, $elapsed, $estimate = false ) {
 		if ( $this->cancel ) {
 			EE::debug( sprintf( 'php-compat cancel of %s: status %s, %d s.', $this->site, $doc['status'], (int) round( $elapsed ) ) );
 
 			return;
 		}
-		$counts = '';
-		$keys   = $this->estimate ? [ 'php_files', 'php_bytes', 'components', 'estimated_seconds' ] : [ 'errors', 'warnings', 'files_checked', 'files_not_checked', 'components_with_errors' ];
+		$estimate = $estimate || $this->estimate;
+		$counts   = '';
+		$keys     = [ 'errors', 'warnings', 'files_checked', 'files_not_checked', 'components_with_errors' ];
+		if ( $estimate ) {
+			$keys = [ 'php_files', 'php_bytes', 'components', 'estimated_seconds' ];
+		}
 		foreach ( $keys as $key ) {
 			if ( isset( $doc[ $key ] ) && is_int( $doc[ $key ] ) ) {
 				$counts .= ", $key {$doc[ $key ]}";
@@ -4189,7 +4431,7 @@ class Site_PHP_Compat {
 		EE::debug(
 			sprintf(
 				'php-compat %s of %s for PHP %s: status %s, safe_to_upgrade %s%s, %d s.',
-				$this->estimate ? 'estimate' : 'scan',
+				$estimate ? 'estimate' : 'scan',
 				$this->site,
 				$this->target,
 				$doc['status'],
@@ -4334,10 +4576,42 @@ class Site_PHP_Compat {
 	}
 
 	/**
+	 * Remove this run's estimate container, which a timeout or a cancel leaves running. The label stays until that worked, so a
+	 * removal a signal or a cancel cuts short is retried by cleanup().
+	 */
+	protected function remove_estimate_container() {
+		if ( null === $this->estimate_label ) {
+			return;
+		}
+		$ids = $this->docker( [ 'docker', 'ps', '-aq', '--filter', 'label=ee-php-compat-estimate=' . $this->estimate_label ], 60 );
+		if ( 0 !== $ids['code'] ) {
+			return;
+		}
+		foreach ( preg_split( '/\s+/', trim( $ids['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $id ) {
+			$rm = $this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
+			if ( 0 !== $rm['code'] && ! preg_match( self::RM_GONE, $rm['stderr'] ) ) {
+				return;
+			}
+		}
+		$this->estimate_label = null;
+	}
+
+	/**
+	 * Clear the progress line, so what follows starts on an empty line.
+	 */
+	public function end_progress() {
+		if ( null !== $this->progress_since ) {
+			$this->progress_since = null;
+			self::say( "\r\033[K", '' );
+		}
+	}
+
+	/**
 	 * Remove a scan container that may still exist, then, once it is gone, the temporary directory; release the lock. Safe to call twice.
 	 */
 	public function cleanup() {
 		$this->cleaning = true;
+		$this->end_progress();
 		if ( null !== $this->active_container ) {
 			$name                   = $this->active_container;
 			$this->active_container = null;
@@ -4347,14 +4621,7 @@ class Site_PHP_Compat {
 				$this->temp_dir = null;
 			}
 		}
-		if ( null !== $this->estimate_label ) {
-			$label                = 'label=ee-php-compat-estimate=' . $this->estimate_label;
-			$this->estimate_label = null;
-			$ids                  = $this->docker( [ 'docker', 'ps', '-aq', '--filter', $label ], 60 );
-			foreach ( preg_split( '/\s+/', trim( $ids['stdout'] ), -1, PREG_SPLIT_NO_EMPTY ) as $id ) {
-				$this->docker( [ 'docker', 'rm', '-f', $id ], 60 );
-			}
-		}
+		$this->remove_estimate_container();
 		if ( null !== $this->temp_dir ) {
 			$dir            = $this->temp_dir;
 			$this->temp_dir = null;

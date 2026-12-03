@@ -1,18 +1,18 @@
 # site-command Behat coverage
 
-Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 19 features, 200 scenarios (240 with outlines expanded): main lane 214, `@wp` 15, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
+Suite for `easyengine/site-command` (the `ee site` command and the html site type, plus `ee site php-compat` on php and wp sites). 20 features, 261 scenarios (301 with outlines expanded): main lane 265, `@wp` 25, `@le` 11. Run it the CI way (`.github/workflows/behat.yml`): the files are copied into a core checkout's `features/` and core's `vendor/bin/behat` runs from the core root as root.
 
 ## Tags
 
 | Tag | Scenarios | Meaning |
 |---|---|---|
-| (none of the tags below) | 187 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
+| (none of the tags below) | 177 | Local only: `*.test` sites, no public DNS, no remote storage, no global restarts. This is the default safe run. The php-compat scenarios pull the scanner image from Docker Hub when it isn't present. |
 | `@known-bug` | 0 | Scenarios that expose open bugs are kept outside this suite and come back with their fixes. The CI lanes still exclude the tag. |
-| `@destructive` | 12 | Restarts the GLOBAL nginx-proxy (proxy cache) or runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists). Every scenario leaves the proxy running. |
-| `@remote` | 10 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
+| `@destructive` | 14 | Restarts the GLOBAL nginx-proxy (proxy cache), runs `ssl-renew --all` (refuses to start when an enabled LE site that isn't the suite's exists), or replaces the host rclone (`@rclone-install`, CI only; an after hook puts it back). Every scenario leaves the proxy running. |
+| `@remote` | 12 | Uses the REAL rclone remote (`rclone-path` in config.yml). Touches only `<rclone-path>/bh-site-command-*`: the rclone path is listed first and only listed suite directories are purged (per site before a scenario, all of them after the feature). |
 | `@le` | 11 | Let's Encrypt issuance on `*.ee4-test.rt.gw`. Locally: real LE, at most 4 certificates per full run; names contain `{RUN_ID}`, so repeated runs never hit the duplicate-certificate limit. On CI all 11 run against Pebble (`.github/behat/pebble-setup.sh`: EE's hardcoded LE host is redirected to Pebble, `{LE_ISSUER}` comes from `EE_BEHAT_LE_ISSUER`). The failed-alias rollback and the ACME cleanup on delete are regression checks for EasyEngine/site-command#505. |
 | `@le-real` | 0 | Needs the public LE service itself (rate limits, the real chain); never runs on CI. None so far: every `@le` scenario works on Pebble. |
-| `@wp` | 15 | Needs the `wp` site type (site-type-wp in the core checkout) and `ee` on PATH; slow. |
+| `@wp` | 25 | Needs the `wp` site type (site-type-wp in the core checkout) and `ee` on PATH; slow. |
 
 Default safe run: `--tags='~@le&&~@remote&&~@destructive&&~@wp'`.
 
@@ -202,6 +202,7 @@ Legend: covered / partial / not covered (reason). Feature files are abbreviated:
 | partial SQL dump left in the webroot after a failed dump | not covered | needs a failing mysqldump (fault injection) |
 | invalid `no-of-backups` | covered | backup: An invalid no-of-backups keeps the backups and warns |
 | per-host remote layout, hosts sharing `rclone-path` | covered | backup: Hosts that share a remote keep their backups apart |
+| official rclone install keeps the host rclone when the download fails (snap, packaged rclone behind an older copy) | covered (CI only) | backup: A failed rclone download keeps a snap rclone; A failed rclone download puts back a packaged rclone behind an older copy |
 | restore without any backup | covered | backup: Restoring a site without backups says so |
 | files and dotfiles not in the backup | covered | backup: A restore removes files that are not in the backup, dotfiles too |
 | WP webroot files beside WordPress, symlinked uploads | covered (@wp) | backup: A WordPress backup holds the files next to WordPress; Symlinked uploads are backed up and restored without a loop |
@@ -225,14 +226,15 @@ Every scan scenario needs core's `img-versions.json` to pin `easyengine/compat-s
 | Item | Status | Scenarios |
 |---|---|---|
 | `--format=json` on a wp and a php site: one-line summary, exit 0, no findings | covered (wp part @wp) | compat: The JSON summary of a WordPress site; The JSON summary of a php site |
-| Table: verdict line first ("Not safe", or "No PHP <v> problems found in …" scoped to what was checked; never "Safe to upgrade"), every error with file, line and sniff, static-analysis line last | covered ("Not safe" part @wp) | compat: The table starts with the verdict line...; The table of a php site without errors says what was checked, never "safe" |
+| Table: the estimate first ("Estimating …", the estimate, "Checking …"), then the verdict line ("Not safe", or "No PHP <v> problems found in …" scoped to what was checked; never "Safe to upgrade"), every error with file, line and sniff, static-analysis line last | covered ("Not safe" part @wp) | compat: The table says how long the check should take, then starts with the verdict line...; The table of a php site without errors says what was checked, never "safe" |
 | WordPress core gate: version.php read, too-old core is "Not safe", undeclared PHP (8.6) is "Can't confirm", JSON `wordpress` object | covered @wp | compat: A WordPress site's verdict covers what was checked, and core by its version |
 | "Can't confirm" verdict line from unchecked files | not covered | needs a file uid 33 can't read; the scanner side is in the dockerfiles fixture test |
 | "Can't confirm" from the php container a user compose file changes: a PHP config directory mounted over /usr/local/etc/php with a prepend in its conf.d, `group_add`, and a `user:` with another group | covered @wp | compat: PHP config, extra groups and another group a user compose file gives the php container make the verdict "can't confirm" |
 | A user compose file's env and a mount outside /var/www: a verdict, and the mount is searched | covered @wp | compat: A user compose file with env and a mount outside /var/www gets a verdict, and the mount is searched |
 | `short_open_tag` from the site's conf.d and a pool's `php_admin_flag` decides whether short-tag code is checked | covered | compat: short_open_tag from the site's PHP config decides whether short-tag code is checked |
 | A WP_CONTENT_DIR outside the WordPress directory and PHP beside WordPress are scanned | covered @wp | compat: A WP_CONTENT_DIR outside the WordPress directory is scanned, and PHP beside it too |
-| A large geo file in the site's nginx config doesn't stop the check | covered @wp | compat: A large geo file in the site's nginx config doesn't stop the check |
+| Only the files nginx loads from `config/nginx/` (from `nginx.conf` along its includes) decide the served root: a script, a `.git/` dir, `*.prev`/`*.bak` copies and dotfiles beside them are ignored, a large geo file main.conf includes is read; a broken loaded file and a second root in a custom include are named in the warning | covered | compat: Only the files nginx loads from config/nginx/ decide the root it serves |
+| What this check can't resolve as nginx does in its container makes the read unsure and checks every release, with the cause in the warning: a link in a glob include's directory, `nginx.conf` as a dangling or outward link, unknown nginx container mounts (docker inspect fails), a file mounted into a glob's directory (the other files there are still read), a `..` or a pattern in an include's directory name, a mount on a stopped nginx container, a mount over the image's `nginx.conf` in the macOS layout; a site without `config/nginx/` returns at once, unsure (its nginx container still mounts the conf directory); without `nginx.conf` the read starts at main.conf and the image's own `fastcgi_params` missing on the host is no doubt | covered | compat: A link in the directory of a glob include…; A stopped nginx container's mounts still count; A site without config/nginx/ returns at once…; In EE's macOS layout a mount over the image's nginx.conf…; A .. in an include path…; A pattern in the directory name of an include…; nginx.conf as a link…; Without nginx.conf (EE's macOS layout)…; Unknown mounts of the nginx container…; A file mounted into the directory of a glob include… |
 | An old release is left out when nginx serves `current`; an nginx include of a file outside `config/nginx/` checks every release | covered @wp | compat: An nginx include of a file outside config/nginx/ checks every release |
 | `--output`: root-owned 0600, replaces an existing file, same fields as the summary, `report`/`report_bytes` | covered | compat: --output writes a root-owned 0600 report... |
 | `--output` in a directory another user owns | covered | compat: --output may be a directory another user owns |
@@ -240,6 +242,11 @@ Every scan scenario needs core's `img-versions.json` to pin `easyengine/compat-s
 | html site refused, bad or missing `--php` (dispatcher and command checks), flags `--cancel` doesn't take | covered | compat: An html site is refused; A bad --php value, a missing one, or a flag --cancel does not take is rejected (outline) |
 | `busy` while a scan of the same site runs (json and table) | covered | compat: A second check while one of the same site runs reports busy |
 | `--estimate` while a check of the same site runs: `busy` with `estimate: true` | covered | compat: An estimate while a check of the same site runs is busy, and --cancel stops that check |
+| Table check whose estimate fails: one line, then the check runs | covered | compat: A table check whose estimate fails says so and checks anyway |
+| Table check whose estimate times out: its container is removed before the check starts | covered | compat: A table check whose estimate times out removes the estimate container, then checks |
+| `ee site delete` during the estimate a table check runs first: the check reports `cancelled` | covered | compat: Deleting a site during the estimate a table check runs first stops the check |
+| `--cancel` during the estimate a table check runs first: `cancelled`, no estimate container left | covered | compat: --cancel during the estimate a table check runs first stops the check |
+| On a terminal: the self-updating elapsed-time line, cleared before the result | covered | compat: On a terminal a table check shows the time elapsed, and clears that line before the result |
 | `--timeout`: `tool_error`, exit 0, no temporary directory or container left | covered | compat: No temporary directory or container is left behind... |
 | Leftover temporary directory and stopped container of a killed run removed | covered | compat: A leftover of a killed check is removed by the next check |
 | `--cancel`: `not_running` with nothing running (json and table); `cancelled` for a running scan container, which is removed with the temporary directory, and a normal check afterwards; a stopped leftover removed; a missing site refused ("Could not find the site…") | covered | compat: --cancel with nothing running says so; --cancel stops the container of a check and removes its temporary directory; --cancel removes the stopped container and directory of a killed check; --cancel of a site that doesn't exist is refused |
@@ -254,10 +261,10 @@ DB and container migrations under `migrations/` (core upgrade flow), the AcmePhp
 
 ## Coverage estimate
 
-Counting the rows above as items: 144 items, 109 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
+Counting the rows above as items: 150 items, 115 covered, 1 partial, 34 not covered (8 of them, marked "not covered yet", are open bugs whose scenarios come back with their fixes), i.e. about 76% of the inventory. Every user-facing subcommand and option of the html type has at least one scenario except `ssl-renew --force`, `clone --ssl/--wildcard` and a live `share`.
 
 ## Known bugs left out
 
-13 scenarios that expose open bugs are not part of this suite; each comes back with the PR that fixes its bug. They cover: the www redirect of a site whose next label starts with `w`, and the redirect after re-enabling a site when the www check fails; the owner lookup of an alias that contains another alias; `update --ssl=inherit` skipping the parent check; the inherit error message dumping the parent site object; the self-signed certificate leaving out alias domains; `ssl-info --get-dns-records` on self-signed sites; `ssl-verify` on a valid Let's Encrypt site; `site reload` exiting 0 when `nginx -t` fails; `site clean` without flags on html sites; invalid `--proxy-cache` values; the removed EE v3 cache flags message; and `update --php` on html sites failing late.
+12 scenarios that expose open bugs are not part of this suite; each comes back with the PR that fixes its bug. They cover: the redirect after re-enabling a site when the www check fails; the owner lookup of an alias that contains another alias; `update --ssl=inherit` skipping the parent check; the inherit error message dumping the parent site object; the self-signed certificate leaving out alias domains; `ssl-info --get-dns-records` on self-signed sites; `ssl-verify` on a valid Let's Encrypt site; `site reload` exiting 0 when `nginx -t` fails; `site clean` without flags on html sites; invalid `--proxy-cache` values; the removed EE v3 cache flags message; and `update --php` on html sites failing late.
 
 PRs that change what passing scenarios assert, to revisit when they merge: EasyEngine/site-command#480 keeps `<site>.lock` after a successful backup/restore (drop the two "lock should not exist" lines in backup).

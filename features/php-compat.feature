@@ -9,10 +9,15 @@ Feature: Check the PHP compatibility of a site's code
     And the site "bh-site-command-180.test" exists, created with "--type=wp"
     And I write "<?php\n/**\n * Plugin Name: Compat Fixture\n * Version: 1.0\n */\n$f = create_function( '', 'return 1;' );\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture/compat-fixture.php"
     And I make everything under "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture" readable by everyone
-    When I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4 --format=json'
+    When I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4 --format=json'
     Then the command should succeed
     And STDOUT should be valid JSON
+    # Only the document: the estimate a table check runs first never happens here.
     And STDOUT should match "/^\{.*\}\n?$/"
+    And STDERR should be empty
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat scan of bh-site-command-180.test for PHP 8.4: status ok"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "php-compat estimate of"
     And the JSON field "v" in STDOUT should be "1"
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "site" in STDOUT should be "bh-site-command-180.test"
@@ -27,7 +32,7 @@ Feature: Check the PHP compatibility of a site's code
     And the docker container "ee-php-compat-bh-site-command-180.test" should not exist
 
   @wp
-  Scenario: The table starts with the verdict line and ends with the static-analysis line
+  Scenario: The table says how long the check should take, then starts with the verdict line and ends with the static-analysis line
     Given "ee" is installed
     And the compat-scanner image is available
     And the site "bh-site-command-180.test" exists, created with "--type=wp"
@@ -35,6 +40,8 @@ Feature: Check the PHP compatibility of a site's code
     And I make everything under "{SITES_DIR}/bh-site-command-180.test/app/htdocs/wp-content/plugins/compat-fixture" readable by everyone
     When I run 'bin/ee site php-compat bh-site-command-180.test --php=8.4'
     Then the command should succeed
+    # Progress goes to stderr, so stdout holds only the result.
+    And STDERR should match "/Estimating how long the check of bh-site-command-180\.test for PHP 8\.4 will take\. This can take a minute or two\.\nIt should take about \d+ (seconds?|minutes?) \(\d+ to \d+\): [\d,]+ PHP files?, \d[\d.]* [KM]B, [\d,]+ components?\.\nChecking bh-site-command-180\.test for PHP 8\.4\. To stop it, run: ee site php-compat bh-site-command-180\.test --cancel\n\n/"
     And STDOUT should match "/^Not safe to upgrade bh-site-command-180\.test to PHP 8\.4: \d+ errors? in \d+ components?\. \d+ warnings?\. \d+ files? checked\.\n/"
     And STDOUT should contain "Compat Fixture 1.0 (plugin compat-fixture): 2 errors, "
     And STDOUT should contain "  compat-fixture.php:6"
@@ -183,6 +190,7 @@ Feature: Check the PHP compatibility of a site's code
     And STDOUT should contain "legacy.php:2"
     # Proves the run did log to ee.log, so the checks below can't pass on an empty log.
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat scan of bh-site-command-181.test for PHP 8.4: status ok"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat estimate of bh-site-command-181.test for PHP 8.4: status ok"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "create_function"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "RemovedFunctions"
     And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "legacy.php"
@@ -265,18 +273,18 @@ Feature: Check the PHP compatibility of a site's code
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so the site record's /var/www/htdocs/current/public is taken as the directory nginx serves."
     # Into a releases/ folder, nginx may serve an old release: none is left out.
     When I write "location /v1/ {\n    alias /var/www/htdocs/releases/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "safe_to_upgrade" in STDOUT should be "false"
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so every release is checked."
     # A variable above current may lead nginx into any release too.
     When I write "location /v1/ {\n    alias /var/www/htdocs/versions/${v}/;\n}\n" to the file "{SITES_DIR}/bh-site-command-186.test/config/nginx/custom/user.conf"
     And I run 'bin/ee site php-compat bh-site-command-186.test --php=8.4 --format=json'
     Then the command should succeed
-    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure, so every release is checked."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-186.test for sure (custom/user.conf line 2), so every release is checked."
 
   @wp
   Scenario: An nginx include of a file outside config/nginx/ checks every release
@@ -300,7 +308,7 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "status" in STDOUT should be "ok"
     And the JSON field "errors" in STDOUT should be "1"
     And the JSON field "checked.excluded_old_releases" in STDOUT should be "[]"
-    And STDERR should contain "The nginx or PHP config of bh-site-command-198.test has a path that can lead into another release, so every release is checked."
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-198.test for sure (custom/user.conf line 1: a file outside config/nginx/), so every release is checked."
 
   Scenario: A php site whose record lost its public dir is checked with a warning
     Given the compat-scanner image is available
@@ -334,16 +342,178 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "checked.dir" in STDOUT should be "{SITES_DIR}/bh-site-command-188.test/app"
     And the docker container "ee-php-compat-bh-site-command-188.test" should not exist
 
-  @wp
-  Scenario: A large geo file in the site's nginx config doesn't stop the check
+  Scenario: Only the files nginx loads from config/nginx/ decide the root it serves
     Given the compat-scanner image is available
-    And the site "bh-site-command-195.test" exists, created with "--type=wp"
-    When I run 'awk "BEGIN { print \"geo \$banned {\"; for ( i = 0; i < 90000; i++ ) printf \"\t10.%d.%d.%d 1;\n\", i % 250, int( i / 250 ) % 250, i % 200; print \"}\" }" > {SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf'
-    Then the file "{SITES_DIR}/bh-site-command-195.test/config/nginx/conf.d/bans.conf" should contain "geo $banned {"
-    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4 --format=json'
+    And the site "bh-site-command-199.test" exists, created with "--type=php"
+    And I write "<?php\neach( $a );\n" to the file "{SITES_DIR}/bh-site-command-199.test/app/htdocs/legacy.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-199.test/app/htdocs" readable by everyone
+    # Beside the config on a real server: a script, a git checkout, old copies with another root. nginx loads none of them.
+    And I write "#!/bin/sh\nfor ip in $(curl -s https://example.com/ips); do echo deny $ip; done > custom/deny.conf\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/ip.sh"
+    And I write "ref: refs/heads/main\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/.git/HEAD"
+    And I write "server {\n    root /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf.prev"
+    And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/user.conf.bak"
+    And I write "location /old/ { root /var/www/htdocs/old; }\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/.old.conf"
+    # A big geo map that main.conf does include.
+    When I run 'awk "BEGIN { print \"geo \$banned {\"; for ( i = 0; i < 90000; i++ ) printf \"\t10.%d.%d.%d 1;\n\", i % 250, int( i / 250 ) % 250, i % 200; print \"}\" }" > {SITES_DIR}/bh-site-command-199.test/config/nginx/banned_geo.conf && sed -i "1i include /usr/local/openresty/nginx/conf/banned_geo.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
     Then the command should succeed
     And the JSON field "status" in STDOUT should be "ok"
-    And the JSON field "wordpress.supports" in STDOUT should be "true"
+    And the JSON field "errors" in STDOUT should be "1"
+    And STDERR should be empty
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat: nginx files read: nginx.conf, mime.types, conf.d/main.conf, banned_geo.conf, "
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "custom/admin-tools.conf (EE's own, not judged)"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "; read for sure; COMPAT_SERVED '/var/www/htdocs'."
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should not contain "ip.sh"
+    # A file nginx does load that this check can't read: the warning names it.
+    When I write "#!/bin/sh\necho deny 10.0.0.1\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (custom/deny.conf line 2), so every release is checked."
+    # An include outside EE's own set counts too.
+    When I run 'rm {SITES_DIR}/bh-site-command-199.test/config/nginx/custom/deny.conf && sed -i "1i include /usr/local/openresty/nginx/conf/extra/*.conf;" {SITES_DIR}/bh-site-command-199.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I write "server {\n    listen 8080;\n    root /var/www/htdocs/old;\n}\n" to the file "{SITES_DIR}/bh-site-command-199.test/config/nginx/extra/old.conf"
+    And I run 'bin/ee site php-compat bh-site-command-199.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-199.test for sure (a second root at extra/old.conf line 3), so the site record's /var/www/htdocs is taken as the directory nginx serves."
+
+  Scenario: A link in the directory of a glob include makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    When I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should be empty
+    # The link resolves in the nginx container, not on this host.
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && mv custom custom.real && ln -s /usr/local/openresty/nginx/conf/custom.real custom'
+    And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should match "/Couldn't read config\/nginx\/ of bh-site-command-200\.test for sure \(conf\.d\/main\.conf line \d+: a link out of config\/nginx\/\), so every release is checked\./"
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && rm custom && mv custom.real custom'
+    Then the command should succeed
+
+  Scenario: nginx.conf as a link, dangling on this host or leading out of config/nginx/, makes the read unsure
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && mv nginx.conf nginx.conf.real && ln -s /usr/local/openresty/nginx/conf/nginx.conf.real nginx.conf'
+    And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-200.test for sure (nginx.conf: a link out of config/nginx/), so every release is checked."
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && cp nginx.conf.real {SITES_DIR}/bh-site-command-200.test/nginx-shared.conf && ln -sfn {SITES_DIR}/bh-site-command-200.test/nginx-shared.conf nginx.conf'
+    And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-200.test for sure (nginx.conf: a link out of config/nginx/), so every release is checked."
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && rm nginx.conf && mv nginx.conf.real nginx.conf'
+    Then the command should succeed
+
+  Scenario: Without nginx.conf (EE's macOS layout) the read starts at main.conf, and the image's own files are no doubt
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    # A macOS host has only main.conf and custom/: nginx reads fastcgi_params from its image.
+    When I run 'cd {SITES_DIR}/bh-site-command-200.test/config/nginx && mv nginx.conf {SITES_DIR}/bh-site-command-200.test/nginx.conf.off && mv fastcgi_params {SITES_DIR}/bh-site-command-200.test/fastcgi_params.off'
+    And I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should be empty
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "php-compat: nginx files read: conf.d/main.conf, custom/"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "; read for sure; COMPAT_SERVED '/var/www/htdocs'."
+    When I run 'mv {SITES_DIR}/bh-site-command-200.test/nginx.conf.off {SITES_DIR}/bh-site-command-200.test/config/nginx/nginx.conf && mv {SITES_DIR}/bh-site-command-200.test/fastcgi_params.off {SITES_DIR}/bh-site-command-200.test/config/nginx/fastcgi_params'
+    Then the command should succeed
+
+  Scenario: A .. in an include path makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-201.test" exists, created with "--type=php"
+    # nginx resolves it in its container, through links and mounts this host doesn't see.
+    When I run 'sed -i "1i include conf.d/../custom/*.conf;" {SITES_DIR}/bh-site-command-201.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-201.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-201.test for sure (conf.d/main.conf line 1: a .. or a pattern in a directory name), so every release is checked."
+
+  Scenario: A pattern in the directory name of an include makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-202.test" exists, created with "--type=php"
+    # nginx resolves it in its container, through links and mounts this host doesn't see.
+    When I run 'sed -i "1i include cust*/*.conf;" {SITES_DIR}/bh-site-command-202.test/config/nginx/conf.d/main.conf'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-202.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-202.test for sure (conf.d/main.conf line 1: a .. or a pattern in a directory name), so every release is checked."
+
+  Scenario: Unknown mounts of the nginx container make the read unsure and check every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    # docker inspect of the nginx container's mounts fails.
+    When I run 'mkdir -p {TMP}/bin && printf "#!/bin/sh\ncase \"\$*\" in *json\\ .Mounts*) echo injected >&2; exit 1;; esac\nexec %s \"\$@\"\n" "$(command -v docker)" > {TMP}/bin/docker && chmod 755 {TMP}/bin/docker'
+    And I run 'PATH={TMP}/bin:$PATH bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-200.test for sure (nginx.conf: the nginx container's mounts are unknown), so every release is checked."
+
+  Scenario: A file mounted into the directory of a glob include makes the read unsure, and the other files there are still read
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    When I write "location /x/ { return 204; }\n" to the file "{SITES_DIR}/bh-site-command-200.test/nginx-extra/extra.conf"
+    And I write "services:\n  nginx:\n    volumes:\n      - ./nginx-extra/extra.conf:/usr/local/openresty/nginx/conf/custom/extra.conf:ro\n" to the file "{SITES_DIR}/bh-site-command-200.test/user-docker-compose/nginx.yml"
+    And I run 'bin/ee site enable bh-site-command-200.test --refresh --force'
+    Then the command should succeed
+    When I note the size of the file "{EE_ROOT_DIR}/logs/ee.log"
+    And I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should match "/Couldn't read config\/nginx\/ of bh-site-command-200\.test for sure \(conf\.d\/main\.conf line \d+: a mount of the nginx container over it\), so every release is checked\./"
+    And what was appended to the file "{EE_ROOT_DIR}/logs/ee.log" since its size was noted should contain "custom/user.conf"
+
+  Scenario: A stopped nginx container's mounts still count
+    Given the compat-scanner image is available
+    And the site "bh-site-command-200.test" exists, created with "--type=php"
+    When I write "location /x/ { return 204; }\n" to the file "{SITES_DIR}/bh-site-command-200.test/nginx-extra/extra.conf"
+    And I write "services:\n  nginx:\n    volumes:\n      - ./nginx-extra/extra.conf:/usr/local/openresty/nginx/conf/custom/extra.conf:ro\n" to the file "{SITES_DIR}/bh-site-command-200.test/user-docker-compose/nginx.yml"
+    And I run 'bin/ee site enable bh-site-command-200.test --refresh --force'
+    Then the command should succeed
+    When I run 'docker stop $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
+    Then the command should succeed
+    When I run 'bin/ee site php-compat bh-site-command-200.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDERR should match "/Couldn't read config\/nginx\/ of bh-site-command-200\.test for sure \(conf\.d\/main\.conf line \d+: a mount of the nginx container over it\), so every release is checked\./"
+    When I run 'docker start $(docker ps -aq --filter label=io.easyengine.site=bh-site-command-200.test --filter label=com.docker.compose.service=nginx)'
+    Then the command should succeed
+
+  Scenario: A site without config/nginx/ returns at once, unsure and checking every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-203.test" exists, created with "--type=php"
+    When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx {SITES_DIR}/bh-site-command-203.test/config/nginx.off'
+    Then the command should succeed
+    # exec: the timeout then reaches ee itself, not only the shell around it.
+    When I run 'exec bin/ee site php-compat bh-site-command-203.test --php=8.4 --format=json' with a timeout of 240 seconds
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    # nginx still reads its conf directory from the site's volume, which the host no longer shows.
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-203.test for sure (nginx.conf: a mount of the nginx container over it), so every release is checked."
+    When I run 'mv {SITES_DIR}/bh-site-command-203.test/config/nginx.off {SITES_DIR}/bh-site-command-203.test/config/nginx'
+    Then the command should succeed
+
+  Scenario: In EE's macOS layout a mount over the image's nginx.conf makes the read unsure and checks every release
+    Given the compat-scanner image is available
+    And the site "bh-site-command-205.test" exists, created with "--type=php"
+    When I run 'cp {SITES_DIR}/bh-site-command-205.test/config/nginx/nginx.conf {SITES_DIR}/bh-site-command-205.test/nginx-own.conf'
+    Then the command should succeed
+    When I write "services:\n  nginx:\n    volumes:\n      - ./nginx-own.conf:/usr/local/openresty/nginx/conf/nginx.conf:ro\n" to the file "{SITES_DIR}/bh-site-command-205.test/user-docker-compose/nginx.yml"
+    And I run 'bin/ee site enable bh-site-command-205.test --refresh --force'
+    Then the command should succeed
+    # On the host only main.conf and custom/ are left, as on macOS; nginx reads the mounted nginx.conf.
+    When I run 'cd {SITES_DIR}/bh-site-command-205.test/config/nginx && mv nginx.conf {SITES_DIR}/bh-site-command-205.test/nginx.conf.off && mv fastcgi_params {SITES_DIR}/bh-site-command-205.test/fastcgi_params.off'
+    And I run 'bin/ee site php-compat bh-site-command-205.test --php=8.4 --format=json'
+    Then the command should succeed
+    And the JSON field "status" in STDOUT should be "ok"
+    And STDERR should contain "Couldn't read config/nginx/ of bh-site-command-205.test for sure (nginx.conf: a mount of the nginx container over it), so every release is checked."
+    When I run 'mv {SITES_DIR}/bh-site-command-205.test/nginx.conf.off {SITES_DIR}/bh-site-command-205.test/config/nginx/nginx.conf && mv {SITES_DIR}/bh-site-command-205.test/fastcgi_params.off {SITES_DIR}/bh-site-command-205.test/config/nginx/fastcgi_params'
+    Then the command should succeed
 
   @wp
   Scenario: With nothing to check the message names the directory checked, and a release layout under htdocs is found
@@ -353,7 +523,13 @@ Feature: Check the PHP compatibility of a site's code
     When I run 'mkdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/* {SITES_DIR}/bh-site-command-189.test/app/wp-config.php {SITES_DIR}/bh-site-command-189.test/off/'
     And I run 'cd {SITES_DIR}/bh-site-command-189.test && {EE} site php-compat --php=8.4'
     Then the command should succeed
-    And STDOUT should contain "No PHP code found to check in bh-site-command-189.test. Looked for PHP in {SITES_DIR}/bh-site-command-189.test/app, except WordPress core and old releases nginx doesn't serve."
+    And STDOUT should be exactly:
+      """
+      No PHP code found to check in bh-site-command-189.test. Looked for PHP in {SITES_DIR}/bh-site-command-189.test/app, except WordPress core and old releases nginx doesn't serve.
+      """
+    # The estimate already found nothing to check, so no check runs.
+    And STDERR should contain "Estimating how long the check of bh-site-command-189.test"
+    And STDERR should not contain "Checking"
     When I run 'mv {SITES_DIR}/bh-site-command-189.test/off/* {SITES_DIR}/bh-site-command-189.test/app/htdocs/ && rmdir {SITES_DIR}/bh-site-command-189.test/off && mv {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content {SITES_DIR}/bh-site-command-189.test/app/htdocs/wp-content-off'
     # A CI/CD deploy: WordPress and its wp-config.php in releases/1, current links to it, wp-cli.yml points there, the record still says htdocs.
     When I run 'cd {SITES_DIR}/bh-site-command-189.test/app/htdocs && mkdir -p releases/1 && for f in *; do [ "$f" = releases ] || mv "$f" releases/1/; done && mv releases/1/wp-content-off releases/1/wp-content && ln -s /var/www/htdocs/releases/1 current && printf "path: current/\n" > wp-cli.yml'
@@ -587,6 +763,104 @@ Feature: Check the PHP compatibility of a site's code
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 
+  # Paused, the estimate a table check runs first can't end before the step after it.
+  Scenario: A table check whose estimate fails says so and checks anyway
+    Given the compat-scanner image is available
+    And the site "bh-site-command-184.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-184.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-184.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)" succeeds
+    And I run 'docker rm -f $(docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)'
+    Then the command should succeed
+    When I wait up to 900 seconds for the background command to finish
+    Then the command should succeed
+    And STDERR should match "/Estimating how long the check of bh-site-command-184\.test for PHP 8\.4 will take\. [^\n]+\nCouldn't estimate how long it will take \(the scanner [^\n]+\); checking anyway\.\nChecking bh-site-command-184\.test for PHP 8\.4\. [^\n]+\n/"
+    And STDOUT should match "/^(No PHP 8\.4|Can't confirm|Not safe) /"
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-184.test" should not exist
+    And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
+
+  # Paused, the estimate never answers: the client gives up after ESTIMATE_TIMEOUT plus the process margin (3 minutes).
+  Scenario: A table check whose estimate times out removes the estimate container, then checks
+    Given the compat-scanner image is available
+    And the site "bh-site-command-184.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-184.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-184.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-184.test)" succeeds
+    And I wait up to 300 seconds until the command "docker inspect -f '{{.State.Running}}' ee-php-compat-bh-site-command-184.test | grep -qx true" succeeds
+    # The check runs alone: the timed-out estimate is gone before it starts.
+    And I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-184.test'
+    Then STDOUT should be empty
+    When I wait up to 900 seconds for the background command to finish
+    Then the command should succeed
+    And STDERR should match "/Estimating how long the check of bh-site-command-184\.test for PHP 8\.4 will take\. [^\n]+\nCouldn't estimate how long it will take \(timed out after 120 s\); checking anyway\.\nChecking bh-site-command-184\.test for PHP 8\.4\. [^\n]+\n/"
+    And STDOUT should match "/^(No PHP 8\.4|Can't confirm|Not safe) /"
+    And the docker container "ee-php-compat-bh-site-command-184.test" should not exist
+
+  Scenario: Deleting a site during the estimate a table check runs first stops the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-191.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-191.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-191.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-191.test)" succeeds
+    And I run 'bin/ee site delete bh-site-command-191.test --yes'
+    Then the command should succeed
+    And the site "bh-site-command-191.test" should not exist
+    When I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-191.test'
+    Then STDOUT should be empty
+    When I wait up to 120 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      The check of bh-site-command-191.test for PHP 8.4 was cancelled.
+      """
+    And STDERR should contain "Estimating how long the check of bh-site-command-191.test for PHP 8.4 will take."
+    And STDERR should not contain "Checking"
+    And the docker container "ee-php-compat-bh-site-command-191.test" should not exist
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-191.test" should not exist
+
+  Scenario: --cancel during the estimate a table check runs first stops the check
+    Given the compat-scanner image is available
+    And the site "bh-site-command-183.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I start 'bin/ee site php-compat bh-site-command-183.test --php=8.4' in the background
+    And I wait up to 120 seconds until the command "docker pause $(docker ps -q --filter label=ee-php-compat-estimate-site=bh-site-command-183.test)" succeeds
+    # The estimate runs under the check's site lock: a second check is busy before it prints anything.
+    And I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4'
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      A check or an estimate of bh-site-command-183.test is already running.
+      """
+    And STDERR should not contain "Estimating"
+    When I run 'bin/ee site php-compat bh-site-command-183.test --cancel'
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      Cancelled the check of bh-site-command-183.test.
+      """
+    When I wait up to 120 seconds for the background command to finish
+    Then the command should succeed
+    And STDOUT should be exactly:
+      """
+      The check of bh-site-command-183.test for PHP 8.4 was cancelled.
+      """
+    And STDERR should contain "Estimating how long the check of bh-site-command-183.test for PHP 8.4 will take."
+    And STDERR should not contain "Checking"
+    When I run 'docker ps -aq --filter label=ee-php-compat-estimate-site=bh-site-command-183.test'
+    Then STDOUT should be empty
+    And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
+
+  Scenario: On a terminal a table check shows the time elapsed, and clears that line before the result
+    Given the compat-scanner image is available
+    And the site "bh-site-command-183.test" exists, created with "--type=php"
+    And the directory "{SITES_DIR}/bh-site-command-183.test/app/htdocs/bulk" holds 5000 generated PHP files
+    When I run 'script -qec "bin/ee site php-compat bh-site-command-183.test --php=8.4" /dev/null > {TMP}/tty.out'
+    Then the command should succeed
+    # cat -v keeps the escape sequences, which the STDOUT steps strip.
+    When I run 'cat -v {TMP}/tty.out'
+    And STDOUT should match "/\^MChecking: \d+s elapsed of about \d+ (seconds?|minutes?) \(\d+ to \d+\)\^\[\[K/"
+    And STDOUT should match "/\^\[\[K\^M\^\[\[K(\^M)?\n(No PHP 8\.4|Can't confirm|Not safe) /"
+
   Scenario: No temporary directory or container is left behind, also when the check times out
     Given the compat-scanner image is available
     And the site "bh-site-command-183.test" exists, created with "--type=php"
@@ -596,6 +870,13 @@ Feature: Check the PHP compatibility of a site's code
     And the JSON field "status" in STDOUT should be "tool_error"
     And the JSON field "safe_to_upgrade" in STDOUT should be null
     And the JSON field "detail" in STDOUT should contain "timed out after 1 s"
+    And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
+    And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
+    # In the table format the estimate runs first and doesn't count against --timeout.
+    When I run 'bin/ee site php-compat bh-site-command-183.test --php=8.4 --timeout=1'
+    Then the command should succeed
+    And STDERR should match "/It should take about [^\n]+\nChecking bh-site-command-183\.test for PHP 8\.4\. /"
+    And STDOUT should match "/^The check of bh-site-command-183\.test for PHP 8\.4 didn't finish: timed out after 1 s/"
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-183.test" should not exist
     And the docker container "ee-php-compat-bh-site-command-183.test" should not exist
 

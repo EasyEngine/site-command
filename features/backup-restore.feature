@@ -293,3 +293,38 @@ Feature: Backup and restore
     And the symlink "{SITES_DIR}/bh-site-command-153.test/app/htdocs/wp-content/uploads" should exist
     And the file "{SITES_DIR}/bh-site-command-153.test/app/htdocs/bh-shared/uploads/bh.txt" should contain "bh-upload"
     And the symlink "{SITES_DIR}/bh-site-command-153.test/app/htdocs/bh-shared/uploads/uploads" should not exist
+
+  # The official rclone install must leave the host's rclone working when the release download fails.
+  # features/rclone-install.sh moves the runner's rclone aside (CI only); the @rclone-install hook puts it back.
+  @destructive @rclone-install
+  Scenario: A failed rclone download keeps a snap rclone
+    Given the html site "bh-site-command-154.test" exists
+    When I run 'bash features/rclone-install.sh snap && bash features/rclone-install.sh block-downloads'
+    Then the command should succeed
+    When I run 'PATH=/var/tmp/bh-site-command-rclone/bin:$PATH:/snap/bin bin/ee site backup bh-site-command-154.test --list'
+    Then the command should fail
+    And STDERR should contain "is installed by snap, and the official build could not be installed."
+    And the file "/snap/bin/rclone" should exist
+    When I run 'bash features/rclone-install.sh unblock-downloads'
+    Then the command should succeed
+    When I run 'PATH=/var/tmp/bh-site-command-rclone/bin:$PATH:/snap/bin bin/ee site backup bh-site-command-154.test --list'
+    Then the command should succeed
+    And STDOUT should contain "Installed the official rclone"
+    And the file "/snap/bin/rclone" should not exist
+    And the file "/usr/bin/rclone" should exist
+
+  @destructive @rclone-install
+  Scenario: A failed rclone download puts back a packaged rclone behind an older copy
+    Given the html site "bh-site-command-154.test" exists
+    When I run 'bash features/rclone-install.sh packaged-behind-old-copy && bash features/rclone-install.sh block-downloads'
+    Then the command should succeed
+    When I run 'bin/ee site backup bh-site-command-154.test --list'
+    Then the command should fail
+    And STDOUT should contain "Put rclone v1.6"
+    And the file "/usr/bin/rclone" should exist
+    When I run 'bash features/rclone-install.sh unblock-downloads'
+    Then the command should succeed
+    When I run 'bin/ee site backup bh-site-command-154.test --list'
+    Then the command should succeed
+    And STDOUT should contain "Installed the official rclone"
+    And the file "/usr/local/bin/rclone" should not exist

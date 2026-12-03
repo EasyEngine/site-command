@@ -588,7 +588,6 @@ function add_site_redirects( string $site_url, bool $ssl, bool $inherit ) {
 	$fs               = new Filesystem();
 	$confd_path       = EE_ROOT_DIR . '/services/nginx-proxy/conf.d/';
 	$config_file_path = $confd_path . $site_url . '-redirect.conf';
-	$has_www          = strpos( $site_url, 'www.' ) === 0;
 	$cert_site_name   = $site_url;
 	$ssl_policy       = get_ssl_policy();
 
@@ -604,16 +603,10 @@ function add_site_redirects( string $site_url, bool $ssl, bool $inherit ) {
 	$key_file  = $certs_dir . $cert_site_name . '.key';
 
 	if ( ( $ssl && file_exists( $crt_file ) && file_exists( $key_file ) ) || ! $ssl ) {
-		if ( $has_www ) {
-			$server_name = ltrim( $site_url, '.www' );
-		} else {
-			$server_name = 'www.' . $site_url;
-		}
-
 		$conf_data = [
 			'site_name'      => $site_url,
 			'cert_site_name' => $cert_site_name,
-			'server_name'    => $server_name,
+			'server_name'    => get_www_counterpart( $site_url ),
 			'ssl'            => $ssl,
 			$conf_ssl_policy => true,
 		];

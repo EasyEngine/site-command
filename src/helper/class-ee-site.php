@@ -2209,12 +2209,7 @@ abstract class EE_Site_Command {
 		if ( ! empty( $wildcard ) ) {
 			$domains[] = "*.{$site_url}";
 		} elseif ( $www_or_non_www || $is_solver_dns ) {
-			if ( 0 === strpos( $site_url, 'www.' ) ) {
-				$www_or_non_www_site_url = ltrim( $site_url, 'www.' );
-			} else {
-				$www_or_non_www_site_url = 'www.' . $site_url;
-			}
-			$domains[] = $www_or_non_www_site_url;
+			$domains[] = \EE\Site\Utils\get_www_counterpart( $site_url );
 		}
 
 		return $domains;
@@ -2255,13 +2250,7 @@ abstract class EE_Site_Command {
 		fwrite( $handle, $random_string );
 		fclose( $handle );
 
-		if ( 0 === strpos( $site_url, 'www.' ) ) {
-			$site_url = ltrim( $site_url, 'www.' );
-		} else {
-			$site_url = 'www.' . $site_url;
-		}
-
-		$site_url .= '/' . $check_file;
+		$site_url = \EE\Site\Utils\get_www_counterpart( $site_url ) . '/' . $check_file;
 
 		$curl = curl_init();
 		curl_setopt( $curl, CURLOPT_URL, $site_url );
@@ -3337,6 +3326,8 @@ abstract class EE_Site_Command {
 	 *
 	 * Runs PHPCompatibility in a throwaway container with no network against a read-only mount of the site's code: all of the site's app/ and the directories its php container mounts, except WordPress core (judged by its version), old releases nginx doesn't serve (a current/ release link) and backup-named files (such as .bak and .orig). It ends with a verdict: no problems found in what was checked (no errors, nothing left unchecked, and for WordPress a core version that WordPress lists as supporting the target PHP; the JSON field safe_to_upgrade is then true), not safe (at least one error, or a WordPress version that doesn't support the target), or can't confirm (something couldn't be checked, such as a file the scanner couldn't read, another WordPress install whose version doesn't support the target, phar archives when the site's code names a phar, a php container mount this check can't reproduce or PHP settings it can't follow; or WordPress hasn't declared support for the target). A phar archive no scanned code names is listed under `ignored` and doesn't change the verdict. Errors in nginx-helper's bundled Predis (admin/predis.php) are ignored, and listed under `ignored`, when the site's php container runs an EasyEngine image and the target is PHP 7.0 or newer: its config then loads the redis extension, so nginx-helper doesn't load Predis. It never says the whole site is safe: WordPress core files are not scanned, only its version is compared with WordPress's own list of supported PHP versions (a WordPress newer than that list counts as supporting what the newest listed version supports, and says so, only when the PHP the site runs now is known and the target isn't below it; otherwise the result is can't confirm). Warnings never change the verdict. The verdict comes from static analysis, which can't see breakage that only shows at runtime.
 	 *
+	 * With the default table format, the command first estimates how long the check will take and prints that, then shows the time elapsed while the check runs (on a terminal), then the result. These progress lines go to stderr and the result to stdout. --format=json prints only the JSON result, with no estimate.
+	 *
 	 * The command exits 0 whenever it printed a result, including when a check of the site is already running (`busy`), was stopped with --cancel (`cancelled`) or couldn't run (`tool_error`).
 	 *
 	 * ## OPTIONS
@@ -3378,7 +3369,7 @@ abstract class EE_Site_Command {
 	 * : Also write the full report, with every error and warning, as JSON to this absolute path: the JSON summary's fields (the same verdict) plus every component and its findings. A finding left out of the verdict stays in its component, marked `"ignored": true`, and its file is listed under `ignored`. The file is owned by root with mode 0600 and replaces an existing one. It is written only when the check finishes with a result (status ok); otherwise an existing file is left as it was. Its directory must exist and be writable, and can't be in /dev, /proc or /sys or be writable by everyone without the sticky bit (/tmp is fine). Not with --estimate.
 	 *
 	 * [--timeout=<seconds>]
-	 * : Time limit for the scan itself, in seconds. A scan that hits it reports tool_error and no verdict. Pulling the scanner image on first use isn't counted. Default: 14400 (4 hours). Not with --estimate.
+	 * : Time limit for the scan itself, in seconds. A scan that hits it reports tool_error and no verdict. Pulling the scanner image on first use and the estimate the table format runs first aren't counted. Default: 14400 (4 hours). Not with --estimate.
 	 *
 	 * [--cancel]
 	 * : Stop the site's running check or estimate, then exit. Prints cancelled when one was stopped (it then reports cancelled, with no verdict and no --output file) and not_running when none was running. Waits up to 60 seconds for the stopped check to clean up. Not with --php, --estimate, --output or --timeout.
@@ -3406,6 +3397,7 @@ abstract class EE_Site_Command {
 		// A check changes nothing to roll back: on a signal, say what happens and exit; the shutdown handler stops the check.
 		if ( function_exists( 'pcntl_signal' ) ) {
 			$stop = function () {
+				$this->php_compat_check->end_progress();
 				\EE::warning( 'Stopping the check: removing its container and temporary files.' );
 				exit( 1 );
 			};

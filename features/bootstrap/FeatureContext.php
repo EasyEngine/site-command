@@ -516,6 +516,23 @@ class FeatureContext implements Context
 	}
 
 	/**
+	 * Puts the runner's own rclone back after a scenario replaced it (features/rclone-install.sh).
+	 *
+	 * @AfterScenario @rclone-install
+	 */
+	public function restoreRclone()
+	{
+		// The helper refuses to set anything up elsewhere, so there is nothing to put back.
+		if ( 'true' !== getenv( 'GITHUB_ACTIONS' ) ) {
+			return;
+		}
+		$run = EE::launch( 'bash ' . escapeshellarg( $this->ee_path . '/features/rclone-install.sh' ) . ' restore', false, true );
+		if ( $run->return_code ) {
+			throw new Exception( "Could not put the runner's rclone back.\n" . $this->describe( $run ) );
+		}
+	}
+
+	/**
 	 * On CI, EE's hardcoded Let's Encrypt host must point at Pebble or a blackhole (.github/behat/pebble-setup.sh), never the real service.
 	 *
 	 * @BeforeSuite
@@ -1831,6 +1848,14 @@ class FeatureContext implements Context
 		foreach ( array_filter( explode( "\n", trim( $run->stdout ) ) ) as $name ) {
 			if ( 0 === strpos( $name, $prefix ) ) {
 				EE::launch( 'docker rm -f ' . escapeshellarg( $name ), false, true );
+			}
+		}
+		// Estimate containers have no name: a killed run can leave one, even paused, which the next pause step would trip over.
+		$estimates = EE::launch( "docker ps -a --format '{{.ID}} {{.Label \"ee-php-compat-estimate-site\"}}' --filter label=ee-php-compat-estimate-site", false, true );
+		foreach ( array_filter( explode( "\n", trim( $estimates->stdout ) ) ) as $line ) {
+			list( $id, $site ) = explode( ' ', "$line ", 2 );
+			if ( 0 === strpos( trim( $site ), self::SITE_PREFIX ) ) {
+				EE::launch( 'docker rm -f ' . escapeshellarg( $id ), false, true );
 			}
 		}
 		// A directory whose container is still there may still be in use: keep it and say so.
