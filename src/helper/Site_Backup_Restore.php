@@ -1309,7 +1309,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		// Replaces a leftover or planted entry of that name, a link included.
 		$write  = function ( $handle ) use ( $content ) {
-			return fwrite( $handle, $content );
+			return strlen( $content ) === fwrite( $handle, $content );
 		};
 		$placed = $this->place_file( $file, 0600, $write );
 		// A disk mounted on app/ itself: a restore refuses that layout, and a backup writes in place as it always did.
@@ -2259,7 +2259,7 @@ DEALLOCATE PREPARE ee_stmt;
 			return;
 		}
 		$this->remove_scratch_dir();
-		if ( ! $this->remove_paths( [ $this->get_restore_journal_file(), $stage, $this->get_compose_snapshot_dir() ] ) ) {
+		if ( ! $this->remove_restore_state( $stage ) ) {
 			EE::warning( sprintf( 'Could not remove %s.', $stage ) );
 		}
 	}
@@ -2297,6 +2297,10 @@ DEALLOCATE PREPARE ee_stmt;
 		for ( $i = count( $txn['pairs'] ) - 1; $i >= 0; $i-- ) {
 			$pair = $txn['pairs'][ $i ];
 			if ( 'in' !== $pair['state'] && ! $this->path_exists( $pair['old'] ) ) {
+				continue;
+			}
+			// Nothing saved, and what was put in went with its directory (a release dir removed since): nothing to undo.
+			if ( ! $this->path_exists( $pair['old'] ) && ! $this->path_exists( dirname( $pair['live'] ) ) ) {
 				continue;
 			}
 			$undone = $this->in_live_dir(
@@ -2371,7 +2375,11 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->remove_sid_settings_copy( $txn );
 			$this->restore_txn = null;
 			$this->remove_scratch_dir();
-			$this->remove_paths( [ $this->get_restore_journal_file(), $txn['stage'], $this->get_compose_snapshot_dir() ] );
+			$journal = $this->get_restore_journal_file();
+			// The journal first: a rollback replayed over a half-removed stage could move the put-back files away.
+			if ( ! $this->remove_paths( [ $journal, $txn['stage'], $this->get_compose_snapshot_dir() ] ) ) {
+				EE::warning( sprintf( 'The site was rolled back, but %s or %s could not be removed.', $journal, $txn['stage'] ) );
+			}
 		}
 
 		return $ok;
@@ -2495,7 +2503,8 @@ DEALLOCATE PREPARE ee_stmt;
 		$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
 		$shape_ok = is_array( $journal ) && is_string( $journal['stage'] ?? null ) && is_array( $journal['pairs'] ?? null );
 		// The rollback walks the pairs by index.
-		if ( ! $shape_ok || ! is_string( $journal['db'] ?? null ) || array_values( $journal['pairs'] ) !== $journal['pairs'] ) {
+		$types_ok = $shape_ok && is_string( $journal['db'] ?? null ) && is_bool( $journal['committed'] ?? false );
+		if ( ! $types_ok || array_values( $journal['pairs'] ) !== $journal['pairs'] ) {
 			return null;
 		}
 		foreach ( $journal['pairs'] as $pair ) {
@@ -2550,7 +2559,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		$this->remove_scratch_dir();
-		$this->remove_paths( [ $journal_file, $stage, $this->get_compose_snapshot_dir() ] );
+		$this->remove_restore_state( $stage );
 	}
 
 	/**
@@ -2622,6 +2631,9 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( null === $made ) {
 			EE::error( sprintf( '%s is not a directory inside the site (a symlink to another directory?). The site was not changed.', $public ) );
 		}
+		if ( ! $made ) {
+			EE::error( sprintf( 'Could not set the mode of %s to 0755.', $public ) );
+		}
 	}
 
 	private function ensure_wp_cli_yml() {
@@ -2635,9 +2647,8 @@ DEALLOCATE PREPARE ee_stmt;
 		$written = $this->in_live_dir(
 			$file,
 			function ( $name ) use ( $wp_cli_yml_path ) {
-				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept. The site owns
-				// it: only its first 64 KiB are read.
-				if ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name, false, null, 0, 65536 ) ) ) {
+				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
+				if ( $this->wp_cli_yml_sets_path( $name ) ) {
 					return true;
 				}
 
@@ -2645,7 +2656,9 @@ DEALLOCATE PREPARE ee_stmt;
 					$name,
 					0644,
 					function ( $handle ) use ( $wp_cli_yml_path ) {
-						return fwrite( $handle, "path: $wp_cli_yml_path/" );
+						$line = "path: $wp_cli_yml_path/";
+
+						return strlen( $line ) === fwrite( $handle, $line );
 					}
 				);
 
@@ -2662,6 +2675,28 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( ! $written ) {
 			$this->fail( sprintf( 'Could not write %s.', $file ) );
 		}
+	}
+
+	/**
+	 * Whether the site's wp-cli.yml sets a path, read only from the regular file lstat() saw (the site can swap the entry for
+	 * a link or a FIFO in between) and only its first 64 KiB.
+	 */
+	private function wp_cli_yml_sets_path( $name ) {
+		$seen = @lstat( $name ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+		if ( false === $seen || 0100000 !== ( $seen['mode'] & 0170000 ) ) {
+			return false;
+		}
+		// 'n' opens with O_NONBLOCK, so a FIFO swapped in can't block the restore.
+		$handle = @fopen( $name, 'rn' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+		if ( false === $handle ) {
+			return false;
+		}
+		$opened = fstat( $handle );
+		$same   = false !== $opened && $opened['dev'] === $seen['dev'] && $opened['ino'] === $seen['ino'];
+		$text   = $same ? (string) stream_get_contents( $handle, 65536 ) : '';
+		fclose( $handle );
+
+		return 1 === preg_match( '/^path:/m', $text );
 	}
 
 	private function exec_or_fail( $command, $error_message ) {
@@ -2736,6 +2771,14 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function remove_paths( array $paths ) {
 		return EE::exec( 'rm -rf -- ' . implode( ' ', array_map( 'escapeshellarg', $paths ) ) );
+	}
+
+	/**
+	 * After a commit, or with nothing to roll back: the stage goes first, so a kill in between can't leave an uncommitted
+	 * stage copy of the journal without the committed one in EE_BACKUP_DIR.
+	 */
+	private function remove_restore_state( $stage ) {
+		return $this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] ) && $this->remove_paths( [ $this->get_restore_journal_file() ] );
 	}
 
 	private function rename_or_fail( $from, $to ) {
