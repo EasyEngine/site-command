@@ -2095,16 +2095,25 @@ DEALLOCATE PREPARE ee_stmt;
 
 	private function swap_in_restore_pairs() {
 		foreach ( $this->restore_txn['pairs'] as $i => $pair ) {
-			// Again just before the renames: the site may have swapped a directory for a link since staging.
-			$this->assert_live_path_in_app( $pair['live'] );
-			if ( $this->path_exists( $pair['live'] ) ) {
-				$this->set_restore_pair_state( $i, 'out' );
-				$this->rename_or_fail( $pair['live'], $pair['old'] );
-			}
-			if ( null !== $pair['new'] && $this->path_exists( $pair['new'] ) ) {
-				$this->set_restore_pair_state( $i, 'in' );
-				$this->fs->mkdir( dirname( $pair['live'] ) );
-				$this->rename_or_fail( $pair['new'], $pair['live'] );
+			$has_new = null !== $pair['new'] && $this->path_exists( $pair['new'] );
+			$swapped = $this->in_live_dir(
+				$pair['live'],
+				function ( $name ) use ( $i, $pair, $has_new ) {
+					if ( $this->path_exists( $name ) ) {
+						$this->set_restore_pair_state( $i, 'out' );
+						$this->rename_or_fail( $name, $pair['old'] );
+					}
+					if ( $has_new ) {
+						$this->set_restore_pair_state( $i, 'in' );
+						$this->rename_or_fail( $pair['new'], $name );
+					}
+
+					return true;
+				},
+				$has_new
+			);
+			if ( null === $swapped ) {
+				$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $pair['live'] ) ) );
 			}
 		}
 	}
@@ -2125,6 +2134,49 @@ DEALLOCATE PREPARE ee_stmt;
 		$real = realpath( $dir );
 		if ( false === $app_real || false === $real || ( $real !== $app_real && 0 !== strpos( $real, $app_real . '/' ) ) ) {
 			$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $live ) ) );
+		}
+	}
+
+	/**
+	 * Run $fn( basename of $live ) inside $live's directory, entered with chdir() and checked with getcwd() to be app/ or
+	 * below, so a directory the site swaps for a symlink afterwards can't redirect the relative renames $fn makes.
+	 * With $create, missing directories are made one level at a time the same way.
+	 *
+	 * @param string   $live   Live path below app/.
+	 * @param callable $fn     Gets the entry name.
+	 * @param bool     $create Create the directory when it is missing.
+	 *
+	 * @return mixed|null What $fn returned, or null when the directory is missing or not inside app/.
+	 */
+	private function in_live_dir( $live, callable $fn, $create = false ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$cwd      = getcwd();
+		$missing  = [];
+		$dir      = dirname( $live );
+		clearstatcache();
+		while ( ! is_dir( $dir ) && dirname( $dir ) !== $dir ) {
+			array_unshift( $missing, basename( $dir ) );
+			$dir = dirname( $dir );
+		}
+		$inside = function () use ( $app_real ) {
+			$here = getcwd();
+
+			return false !== $app_real && false !== $here && ( $here === $app_real || 0 === strpos( $here, $app_real . '/' ) );
+		};
+
+		try {
+			$entered = ( $create || empty( $missing ) ) && @chdir( $dir ) && $inside(); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+			foreach ( $missing as $name ) {
+				// mkdir() never follows a link at $name; chdir() would, and the check then fails.
+				$entered = $entered && ( @mkdir( $name, 0755 ) || is_dir( $name ) ) && @chdir( $name ) && $inside(); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			}
+
+			return $entered ? $fn( basename( $live ) ) : null;
+		} finally {
+			if ( false !== $cwd ) {
+				chdir( $cwd );
+			}
+			clearstatcache();
 		}
 	}
 
@@ -2196,17 +2248,33 @@ DEALLOCATE PREPARE ee_stmt;
 
 		for ( $i = count( $txn['pairs'] ) - 1; $i >= 0; $i-- ) {
 			$pair = $txn['pairs'][ $i ];
-			if ( 'in' === $pair['state'] && $this->path_exists( $pair['live'] ) && ! $this->path_exists( $pair['new'] ) ) {
-				$this->fs->mkdir( dirname( $pair['new'] ) );
-				$ok = $this->rename_quietly( $pair['live'], $pair['new'] ) && $ok;
+			if ( 'in' !== $pair['state'] && ! $this->path_exists( $pair['old'] ) ) {
+				continue;
 			}
-			if ( $this->path_exists( $pair['old'] ) ) {
-				// Something (a running request) recreated the live path between the two renames: move it aside.
-				if ( $this->path_exists( $pair['live'] ) ) {
-					$this->rename_quietly( $pair['live'], $txn['stage'] . '/displaced-' . $i );
+			$undone = $this->in_live_dir(
+				$pair['live'],
+				function ( $name ) use ( $i, $pair, $txn ) {
+					$undone = true;
+					if ( 'in' === $pair['state'] && $this->path_exists( $name ) && null !== $pair['new'] && ! $this->path_exists( $pair['new'] ) ) {
+						$this->fs->mkdir( dirname( $pair['new'] ) );
+						$undone = $this->rename_quietly( $name, $pair['new'] );
+					}
+					if ( $this->path_exists( $pair['old'] ) ) {
+						// Something (a running request) recreated the live path between the two renames: move it aside.
+						if ( $this->path_exists( $name ) ) {
+							$this->rename_quietly( $name, $txn['stage'] . '/displaced-' . $i );
+						}
+						$undone = ! $this->path_exists( $name ) && $this->rename_quietly( $pair['old'], $name ) && $undone;
+					}
+
+					return $undone;
 				}
-				$ok = ! $this->path_exists( $pair['live'] ) && $this->rename_quietly( $pair['old'], $pair['live'] ) && $ok;
+			);
+			// Never through a directory that now leads outside the site: kept in the stage, which then stays.
+			if ( null === $undone ) {
+				EE::warning( sprintf( 'Did not put back %s: %s is missing or leads outside the site.', $pair['live'], dirname( $pair['live'] ) ) );
 			}
+			$ok = true === $undone && $ok;
 		}
 
 		if ( 'importing' === $txn['db'] ) {
