@@ -1308,13 +1308,14 @@ DEALLOCATE PREPARE ee_stmt;
 		$file = $this->prepare_scratch_dir() . '/' . $name;
 
 		// Replaces a leftover or planted entry of that name, a link included.
-		$placed = $this->place_file(
-			$file,
-			0600,
-			function ( $handle ) use ( $content ) {
-				return fwrite( $handle, $content );
-			}
-		);
+		$write  = function ( $handle ) use ( $content ) {
+			return fwrite( $handle, $content );
+		};
+		$placed = $this->place_file( $file, 0600, $write );
+		// A disk mounted on app/ itself: a restore refuses that layout, and a backup writes in place as it always did.
+		if ( null === $placed ) {
+			$placed = $this->write_file_in_place( $file, $write );
+		}
 		if ( ! $placed ) {
 			$this->fail( sprintf( 'Could not write %s.', $file ) );
 		}
@@ -1324,6 +1325,26 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		return $file;
+	}
+
+	/**
+	 * The way scratch files were written before place_file(): the leftover goes, then a new file. Weaker (fopen()'s 'x'
+	 * follows a dangling link planted in between), only for layouts where place_file() can't work.
+	 *
+	 * @param string   $file  Path in the scratch dir.
+	 * @param callable $write Gets the open handle.
+	 *
+	 * @return bool
+	 */
+	private function write_file_in_place( $file, callable $write ) {
+		if ( $this->path_exists( $file ) ) {
+			unlink( $file );
+		}
+		$umask  = umask( 0077 );
+		$handle = @fopen( $file, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
+		umask( $umask );
+
+		return false !== $handle && false !== $write( $handle ) && fclose( $handle );
 	}
 
 	/**
@@ -2620,16 +2641,21 @@ DEALLOCATE PREPARE ee_stmt;
 					return true;
 				}
 
-				return $this->place_file(
+				$placed = $this->place_file(
 					$name,
 					0644,
 					function ( $handle ) use ( $wp_cli_yml_path ) {
 						return fwrite( $handle, "path: $wp_cli_yml_path/" );
 					}
 				);
+
+				return null === $placed ? 'mount' : $placed;
 			},
 			true
 		);
+		if ( 'mount' === $written ) {
+			EE::error( sprintf( '%s is on a mount of its own inside the site. Unmount it before a restore. The site was not changed.', dirname( $file ) ) );
+		}
 		if ( null === $written ) {
 			$this->fail( sprintf( '%s is not a directory inside the site (a symlink to another directory?), so the restore stopped.', dirname( $file ) ) );
 		}
@@ -2652,15 +2678,20 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param int      $mode   Mode of the new file.
 	 * @param callable $write  Gets the open handle; returns false on failure.
 	 *
-	 * @return bool
+	 * @return bool|null Null when $target is on another mount than app/'s directory, so nothing was tried.
 	 */
 	private function place_file( $target, $mode, callable $write ) {
 		$app_real = realpath( $this->get_site_app_dir() );
 		$dir      = false === $app_real ? '' : dirname( $app_real );
-		$here     = @stat( dirname( $target ) ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
-		// Across filesystems rename() falls back to a copy, which opens $target by path.
-		if ( '' === $dir || false === $here || stat( $dir )['dev'] !== $here['dev'] ) {
-			return false;
+		$here     = realpath( dirname( $target ) );
+		// Across mounts rename() falls back to a copy, which opens $target by path; a bind mount keeps the device number.
+		if ( '' === $dir || false === $here || stat( $dir )['dev'] !== stat( $here )['dev'] ) {
+			return null;
+		}
+		foreach ( $this->get_mount_points() as $point ) {
+			if ( $point === $app_real || ( 0 === strpos( $point, $app_real . '/' ) && 0 === strpos( $here . '/', $point . '/' ) ) ) {
+				return null;
+			}
 		}
 		$tmp    = $dir . '/.ee-new-' . bin2hex( random_bytes( 8 ) );
 		$umask  = umask( 0777 & ~$mode );
