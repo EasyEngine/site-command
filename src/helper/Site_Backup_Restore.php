@@ -502,7 +502,7 @@ DEALLOCATE PREPARE ee_stmt;
 			$shell_command .= ' --skip-plugins --skip-themes ';
 		}
 		$shell_command .= $command;
-		$output        = EE::launch( $this->get_ee_shell_command( $shell_command ) );
+		$output        = $this->launch_ee_shell( $shell_command );
 		$clean_output  = trim( $output->stdout );
 
 		return empty( $clean_output ) ? '-' : $clean_output;
@@ -515,6 +515,17 @@ DEALLOCATE PREPARE ee_stmt;
 	 *
 	 * @return string
 	 */
+	/**
+	 * Run $command through `ee shell` from EE_ROOT_DIR: a child ee reads ee.yml upward from its cwd, which must never be the site's.
+	 *
+	 * @param string $command Command for the site's shell.
+	 *
+	 * @return \EE\ProcessRun
+	 */
+	private function launch_ee_shell( $command ) {
+		return EE::launch( $this->get_ee_shell_command( $command ), false, true, [], null, EE_ROOT_DIR );
+	}
+
 	private function get_ee_shell_command( $command ) {
 		$ee_script = class_exists( 'Phar' ) ? \Phar::running( false ) : '';
 		if ( '' === $ee_script ) {
@@ -942,7 +953,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$backup_command = sprintf( 'mysqldump --defaults-extra-file=%s --skip-ssl --single-transaction %s > /var/www/%s/%s', $this->write_mysql_defaults_file(), $this->get_shell_safe_db_name(), self::RESTORE_STAGE_DIR, $sql_filename );
 		// Checked: the redirect creates the file even when mysqldump fails (e.g. it can't read the option file).
-		$result = EE::launch( $this->get_ee_shell_command( $backup_command ) );
+		$result = $this->launch_ee_shell( $backup_command );
 		$this->remove_mysql_defaults_files();
 
 		clearstatcache();
@@ -1387,7 +1398,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return object The finished process (stdout, stderr).
 	 */
 	private function run_checked_shell_command( $command, $error_message ) {
-		$output = EE::launch( $this->get_ee_shell_command( $command ) );
+		$output = $this->launch_ee_shell( $command );
 
 		if ( $output->return_code ) {
 			EE::error( $error_message . ' ' . trim( $output->stdout . ' ' . $output->stderr ) );
@@ -1546,7 +1557,9 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		$this->remove_scratch_dir();
-		$this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] );
+		if ( ! $this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] ) ) {
+			EE::error( sprintf( 'Could not clear %s from an earlier restore. The site was not changed.', $stage ) );
+		}
 		$this->fs->mkdir( [ $stage . '/new', $stage . '/old' ], 0700 );
 
 		$this->restore_txn = [
@@ -2021,7 +2034,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		if ( 'wp' === $this->site_data['site_type'] ) {
-			$flush = EE::launch( $this->get_ee_shell_command( 'wp cache flush --skip-plugins --skip-themes' ) );
+			$flush = $this->launch_ee_shell( 'wp cache flush --skip-plugins --skip-themes' );
 			if ( $flush->return_code ) {
 				EE::warning( 'Could not flush the WordPress object cache.' );
 			}
@@ -2047,7 +2060,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$scratch = $this->prepare_scratch_dir();
 
 		$command = sprintf( 'mysqldump --defaults-extra-file=%s --skip-ssl --single-transaction %s > /var/www/%s/db-before.sql', $this->write_mysql_defaults_file(), $this->get_shell_safe_db_name(), self::RESTORE_STAGE_DIR );
-		$result  = EE::launch( $this->get_ee_shell_command( $command ) );
+		$result  = $this->launch_ee_shell( $command );
 		$this->remove_mysql_defaults_files();
 
 		clearstatcache();
@@ -2096,24 +2109,36 @@ DEALLOCATE PREPARE ee_stmt;
 	private function swap_in_restore_pairs() {
 		foreach ( $this->restore_txn['pairs'] as $i => $pair ) {
 			$has_new = null !== $pair['new'] && $this->path_exists( $pair['new'] );
-			$swapped = $this->in_live_dir(
+			// Nothing to move out of a directory that doesn't exist, and nothing to put there.
+			if ( ! $has_new && ! is_dir( dirname( $pair['live'] ) ) ) {
+				continue;
+			}
+			// Never exits inside: exit() skips in_live_dir()'s finally and would leave the process in the site's directory.
+			$failed = $this->in_live_dir(
 				$pair['live'],
 				function ( $name ) use ( $i, $pair, $has_new ) {
 					if ( $this->path_exists( $name ) ) {
 						$this->set_restore_pair_state( $i, 'out' );
-						$this->rename_or_fail( $name, $pair['old'] );
+						if ( ! $this->rename_quietly( $name, $pair['old'] ) ) {
+							return [ $pair['live'], $pair['old'] ];
+						}
 					}
 					if ( $has_new ) {
 						$this->set_restore_pair_state( $i, 'in' );
-						$this->rename_or_fail( $pair['new'], $name );
+						if ( ! $this->rename_quietly( $pair['new'], $name ) ) {
+							return [ $pair['new'], $pair['live'] ];
+						}
 					}
 
-					return true;
+					return [];
 				},
 				$has_new
 			);
-			if ( null === $swapped ) {
+			if ( null === $failed ) {
 				$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $pair['live'] ) ) );
+			}
+			if ( $failed ) {
+				$this->fail( vsprintf( 'Failed to move %s to %s.', $failed ) );
 			}
 		}
 	}
@@ -2173,9 +2198,8 @@ DEALLOCATE PREPARE ee_stmt;
 
 			return $entered ? $fn( basename( $live ) ) : null;
 		} finally {
-			if ( false !== $cwd ) {
-				chdir( $cwd );
-			}
+			// Never left in the site's directory, also when the starting one is gone.
+			chdir( false !== $cwd && is_dir( $cwd ) ? $cwd : EE_ROOT_DIR );
 			clearstatcache();
 		}
 	}
@@ -2301,7 +2325,7 @@ DEALLOCATE PREPARE ee_stmt;
 				}
 				$reset   = $this->write_scratch_file( 'db-reset.sql', self::DB_RESET_SQL );
 				$command = sprintf( 'mysql --defaults-extra-file=%1$s --skip-ssl %2$s < /var/www/%3$s/db-reset.sql 2>&1 && mysql --defaults-extra-file=%1$s --loose-skip-print-query-on-error --skip-ssl %2$s < /var/www/%3$s/db-before.sql 2>&1', $this->write_mysql_defaults_file(), $this->site_data['db_name'], self::RESTORE_STAGE_DIR );
-				$result  = EE::launch( $this->get_ee_shell_command( $command ) );
+				$result  = $this->launch_ee_shell( $command );
 				$this->remove_mysql_defaults_files();
 				foreach ( [ $view, $reset ] as $file ) {
 					if ( $this->path_exists( $file ) ) {
@@ -2361,6 +2385,8 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	public function rollback_restore_on_shutdown() {
 		$this->in_shutdown = true;
+		// An exit may have left the process anywhere, also in the site's directory, where child ee processes would read its ee.yml.
+		chdir( EE_ROOT_DIR );
 		try {
 			$this->rollback_unfinished_restore();
 		} catch ( \Throwable $e ) {
@@ -2583,16 +2609,27 @@ DEALLOCATE PREPARE ee_stmt;
 			$file,
 			function ( $name ) use ( $wp_cli_yml_path ) {
 				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
-				if ( ! ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name ) ) ) ) {
-					$this->fs->dumpFile( $name, "path: $wp_cli_yml_path/" );
+				if ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name ) ) ) {
+					return true;
+				}
+				// The site owns this dir: 'x' (O_EXCL) never writes through a link it puts at the temp name, and nothing is
+				// chmodded by path. The rename replaces a link at wp-cli.yml itself.
+				$tmp  = '.wp-cli.yml.' . bin2hex( random_bytes( 6 ) );
+				$file = @fopen( $tmp, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
+				$ok   = false !== $file && false !== fwrite( $file, "path: $wp_cli_yml_path/" ) && fclose( $file ) && $this->rename_quietly( $tmp, $name );
+				if ( ! $ok && false !== $file && $this->path_exists( $tmp ) ) {
+					unlink( $tmp );
 				}
 
-				return true;
+				return $ok;
 			},
 			true
 		);
 		if ( null === $written ) {
 			$this->fail( sprintf( '%s is not a directory inside the site (a symlink to another directory?), so the restore stopped.', dirname( $file ) ) );
+		}
+		if ( ! $written ) {
+			$this->fail( sprintf( 'Could not write %s.', $file ) );
 		}
 	}
 
@@ -3385,7 +3422,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$defaults_file = $this->write_mysql_defaults_file();
 		$command       = sprintf( 'mysql --defaults-extra-file=%s --skip-ssl < /var/www/htdocs/db_size_query.sql', $defaults_file );
 
-		$output = EE::launch( $this->get_ee_shell_command( $command ) );
+		$output = $this->launch_ee_shell( $command );
 
 
 		$this->fs->remove( $query_file );
