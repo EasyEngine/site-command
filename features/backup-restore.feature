@@ -294,6 +294,22 @@ Feature: Backup and restore
     And the file "{SITES_DIR}/bh-site-command-153.test/app/htdocs/bh-shared/uploads/bh.txt" should contain "bh-upload"
     And the symlink "{SITES_DIR}/bh-site-command-153.test/app/htdocs/bh-shared/uploads/uploads" should not exist
 
+  # 7-Zip 23+ followed links in the config volumes into conf.zip, and the restore recreated links the backup held.
+  Scenario: A symlink in the nginx config volume is not backed up as its target nor restored
+    Given the html site "bh-site-command-206.test" exists
+    And there are no remote backups for site "bh-site-command-206.test"
+    When I run 'ln -s /etc/hostname {SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link'
+    Then the command should succeed
+    When I run 'bin/ee site backup bh-site-command-206.test'
+    Then the command should succeed
+    When I run 'rm {SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link'
+    And I run 'bin/ee site restore bh-site-command-206.test'
+    Then the command should succeed
+    And STDERR should contain "Not restoring 1 symlink(s) the backup holds in config/nginx: bh-link."
+    And the symlink "{SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link" should not exist
+    And the file "{SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link" should not exist
+    And the file "{SITES_DIR}/bh-site-command-206.test/config/nginx/conf.d/main.conf" should contain "server_name bh-site-command-206.test;"
+
   # The official rclone install must leave the host's rclone working when the release download fails.
   # features/rclone-install.sh moves the runner's rclone aside (CI only); the @rclone-install hook puts it back.
   @destructive @rclone-install

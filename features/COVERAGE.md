@@ -206,6 +206,7 @@ Legend: covered / partial / not covered (reason). Feature files are abbreviated:
 | restore without any backup | covered | backup: Restoring a site without backups says so |
 | files and dotfiles not in the backup | covered | backup: A restore removes files that are not in the backup, dotfiles too |
 | WP webroot files beside WordPress, symlinked uploads | covered (@wp) | backup: A WordPress backup holds the files next to WordPress; Symlinked uploads are backed up and restored without a loop |
+| symlinks in the nginx config volume: stored as links in conf.zip, not recreated on restore | covered | backup: A symlink in the nginx config volume is not backed up as its target nor restored |
 | restore rollback, disk-full extraction | not covered | needs fault injection or a small filesystem |
 
 ### clone / sync
