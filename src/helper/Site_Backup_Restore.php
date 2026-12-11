@@ -1545,7 +1545,7 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( "These mount points are inside the site directory:\n%s\nUnmount them before a restore. The site was not changed.", implode( "\n", $mounts ) ) );
 		}
 
-		if ( 0 === strpos( $stage, $this->get_restore_scratch_dir() . '/' ) ) {
+		if ( $this->is_stage_in_site( $stage ) ) {
 			EE::warning( 'app/ is on a filesystem of its own, so the restore stages the files inside it, where the site\'s own code can reach them.' );
 		}
 		$this->remove_scratch_dir();
@@ -1585,6 +1585,17 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		return $app_dir . '/' . self::RESTORE_STAGE_DIR . '/stage';
+	}
+
+	/**
+	 * The fallback stage inside app/: the site's containers can write there, so nothing in it is trusted.
+	 *
+	 * @param string $stage Stage dir.
+	 *
+	 * @return bool
+	 */
+	private function is_stage_in_site( $stage ) {
+		return 0 === strpos( $stage, $this->get_restore_scratch_dir() . '/' );
 	}
 
 	/**
@@ -1634,8 +1645,25 @@ DEALLOCATE PREPARE ee_stmt;
 	private function write_restore_journal() {
 		$journal = json_encode( $this->restore_txn, JSON_PRETTY_PRINT );
 		$this->fs->dumpFile( $this->get_restore_journal_file(), $journal );
-		// Second copy with the files it describes, in case EE_BACKUP_DIR is cleaned by hand.
-		$this->fs->dumpFile( $this->restore_txn['stage'] . '/journal.json', $journal );
+		// Second copy with the files it describes, in case EE_BACKUP_DIR is cleaned by hand; only where the site can't forge it.
+		if ( ! $this->is_stage_in_site( $this->restore_txn['stage'] ) ) {
+			$this->fs->dumpFile( $this->restore_txn['stage'] . '/journal.json', $journal );
+		}
+	}
+
+	/**
+	 * Journal files that may describe a restore: EE_BACKUP_DIR's, else the stage copy when the site can't write it.
+	 *
+	 * @return string[]
+	 */
+	private function get_trusted_restore_journal_files() {
+		$stage = $this->get_restore_stage_dir();
+		$files = [ $this->get_restore_journal_file() ];
+		if ( ! $this->is_stage_in_site( $stage ) ) {
+			$files[] = $stage . '/journal.json';
+		}
+
+		return $files;
 	}
 
 	/**
@@ -1644,23 +1672,21 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return array|null
 	 */
 	private function read_unfinished_restore_journal() {
-		$unfinished = null;
-		foreach ( [ $this->get_restore_journal_file(), $this->get_restore_stage_dir() . '/journal.json' ] as $file ) {
+		foreach ( $this->get_trusted_restore_journal_files() as $file ) {
 			$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
 			if ( ! is_array( $journal ) || ! isset( $journal['stage'], $journal['pairs'], $journal['db'] ) ) {
 				continue;
 			}
-			// The copies are written one after the other: a kill in between leaves one committed and one not.
-			if ( ! empty( $journal['committed'] ) ) {
+			// The first readable one decides: EE_BACKUP_DIR's is written first, so it is never behind the stage copy.
+			// A committed journal, or one without its stage dir (a deleted site), leaves nothing to roll back.
+			if ( ! empty( $journal['committed'] ) || ! is_dir( $journal['stage'] ) || ! $this->restore_has_changes( $journal ) ) {
 				return null;
 			}
-			// A journal without its stage dir is from a deleted site: nothing to roll back.
-			if ( null === $unfinished && is_dir( $journal['stage'] ) ) {
-				$unfinished = $journal;
-			}
+
+			return $journal;
 		}
 
-		return null !== $unfinished && $this->restore_has_changes( $unfinished ) ? $unfinished : null;
+		return null;
 	}
 
 	/**
@@ -2197,7 +2223,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function remove_sid_settings_copy( array $txn ) {
 		$file = $txn['sid_copy'] ?? null;
-		// The journal may be the stage's copy, which the site can write when the stage is inside app/: only the exact path the restore writes.
+		// The journal is read back from disk: only the exact path the restore writes.
 		$shape = '#^' . preg_quote( EE_BACKUP_DIR . '/', '#' ) . 'session-sid-settings-[0-9]+-[0-9]+-restore-[0-9]+/' . preg_quote( (string) $this->site_data['site_url'], '#' ) . '/php\.ini\z#';
 		if ( ! is_string( $file ) || false !== strpos( $file, '..' ) || ! preg_match( $shape, $file ) ) {
 			return;
@@ -2305,8 +2331,17 @@ DEALLOCATE PREPARE ee_stmt;
 		$journal      = $this->read_unfinished_restore_journal();
 		$stage        = $this->get_restore_stage_dir();
 
-		if ( null === $journal && ! empty( $this->list_dir( $stage . '/old' ) ) && ! is_file( $stage . '/journal.json' ) ) {
-			EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
+		$trusted = array_filter( $this->get_trusted_restore_journal_files(), 'is_file' );
+		if ( null === $journal && empty( $trusted ) ) {
+			if ( ! empty( $this->list_dir( $stage . '/old' ) ) ) {
+				EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
+			}
+			// Left by an earlier version (or put there by the site): never used, and may be all that describes a half-done restore.
+			if ( $this->is_stage_in_site( $stage ) && $this->path_exists( $stage . '/journal.json' ) ) {
+				$message = 'An earlier restore left %1$s/journal.json, which is inside the site and is not used. Check the site and %1$s'
+					. ' (the previous database may be in db-before.sql there), remove %1$s and run the restore again.';
+				EE::error( sprintf( $message, $stage ) );
+			}
 		}
 
 		if ( null !== $journal ) {
