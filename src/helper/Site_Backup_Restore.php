@@ -2095,6 +2095,8 @@ DEALLOCATE PREPARE ee_stmt;
 
 	private function swap_in_restore_pairs() {
 		foreach ( $this->restore_txn['pairs'] as $i => $pair ) {
+			// Again just before the renames: the site may have swapped a directory for a link since staging.
+			$this->assert_live_path_in_app( $pair['live'] );
 			if ( $this->path_exists( $pair['live'] ) ) {
 				$this->set_restore_pair_state( $i, 'out' );
 				$this->rename_or_fail( $pair['live'], $pair['old'] );
@@ -2104,6 +2106,25 @@ DEALLOCATE PREPARE ee_stmt;
 				$this->fs->mkdir( dirname( $pair['live'] ) );
 				$this->rename_or_fail( $pair['new'], $pair['live'] );
 			}
+		}
+	}
+
+	/**
+	 * Stop unless the directory of a live path (its nearest existing one) resolves inside app/: the site can make a directory
+	 * there a symlink to another site's files, which root would then move aside and delete.
+	 *
+	 * @param string $live Live path below app/.
+	 */
+	private function assert_live_path_in_app( $live ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$dir      = dirname( $live );
+		clearstatcache();
+		while ( ! $this->path_exists( $dir ) && dirname( $dir ) !== $dir ) {
+			$dir = dirname( $dir );
+		}
+		$real = realpath( $dir );
+		if ( false === $app_real || false === $real || ( $real !== $app_real && 0 !== strpos( $real, $app_real . '/' ) ) ) {
+			$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $live ) ) );
 		}
 	}
 
@@ -2117,6 +2138,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param string|null $new  Staged replacement; none = the live entry is removed.
 	 */
 	private function add_restore_pair( $live, $new = null ) {
+		$this->assert_live_path_in_app( $live );
 		$this->restore_txn['pairs'][] = [
 			'live'  => $live,
 			'new'   => $new,
