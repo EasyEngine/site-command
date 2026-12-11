@@ -1545,9 +1545,6 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( "These mount points are inside the site directory:\n%s\nUnmount them before a restore. The site was not changed.", implode( "\n", $mounts ) ) );
 		}
 
-		if ( $this->is_stage_in_site( $stage ) ) {
-			EE::warning( 'app/ is on a filesystem of its own, so the restore stages the files inside it, where the site\'s own code can reach them.' );
-		}
 		$this->remove_scratch_dir();
 		$this->fs->remove( [ $stage, $this->get_compose_snapshot_dir() ] );
 		$this->fs->mkdir( [ $stage . '/new', $stage . '/old' ], 0700 );
@@ -2146,7 +2143,9 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 		if ( ! empty( $txn['conf'] ) ) {
 			$saved = $txn['stage'] . '/config-before/nginx';
-			if ( is_dir( $saved ) && ! EE::exec( sprintf( 'rsync -a --ignore-times --delete %s/ %s/', escapeshellarg( $saved ), escapeshellarg( $config_dir . '/nginx' ) ) ) ) {
+			// No links: EE puts none in the nginx config, and root would follow them there later.
+			$rsync = sprintf( 'rsync -a --no-links --ignore-times --delete %s/ %s/', escapeshellarg( $saved ), escapeshellarg( $config_dir . '/nginx' ) );
+			if ( is_dir( $saved ) && ! EE::exec( $rsync ) ) {
 				EE::warning( 'Could not put back the nginx configuration.' );
 				$ok = false;
 			}
@@ -2338,22 +2337,15 @@ DEALLOCATE PREPARE ee_stmt;
 	 * Roll back a restore that was killed before it finished (its journal is left in EE_BACKUP_DIR).
 	 */
 	private function recover_interrupted_restore() {
+		$this->refuse_stage_inside_site();
 		$journal_file = $this->get_restore_journal_file();
 		$journal      = $this->read_unfinished_restore_journal();
 		$stage        = $this->get_restore_stage_dir();
 
 		// An unreadable journal counts as none, so the previous files in old/ are kept.
 		$trusted = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
-		if ( null === $journal && empty( $trusted ) ) {
-			if ( ! empty( $this->list_dir( $stage . '/old' ) ) ) {
-				EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
-			}
-			// Left by an earlier version (or put there by the site): never used, and may be all that describes a half-done restore.
-			if ( $this->is_stage_in_site( $stage ) && $this->path_exists( $stage . '/journal.json' ) ) {
-				$message = 'An earlier restore left %1$s/journal.json, which is inside the site and is not used. Check the site and %1$s'
-					. ' (the previous database may be in db-before.sql there), remove %1$s and run the restore again.';
-				EE::error( sprintf( $message, $stage ) );
-			}
+		if ( null === $journal && empty( $trusted ) && ! empty( $this->list_dir( $stage . '/old' ) ) ) {
+			EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
 		}
 
 		if ( null !== $journal ) {
@@ -2368,6 +2360,30 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$this->remove_scratch_dir();
 		$this->fs->remove( [ $journal_file, $stage, $this->get_compose_snapshot_dir() ] );
+	}
+
+	/**
+	 * Refuse a restore that would stage inside app/: the site's code can swap that stage, and the restore and its rollback
+	 * would then move, read and chmod the site's files and links as root.
+	 */
+	private function refuse_stage_inside_site() {
+		$stage = $this->get_restore_stage_dir();
+		if ( ! $this->is_stage_in_site( $stage ) ) {
+			return;
+		}
+		$app      = $this->get_site_app_dir();
+		$app_real = realpath( $app );
+		if ( false === $app_real ) {
+			EE::error( sprintf( '%s is missing, so there is nothing to restore into. The site was not changed.', $app ) );
+		}
+		$journal = $this->get_restore_journal_file();
+		$message = '%1$s is not on the same writable filesystem as %2$s, so a restore would stage the site\'s files inside the site,'
+			. ' where its own code can change them before EE uses them as root. Put both on one filesystem (for example, mount the disk'
+			. ' at %2$s instead of at app/), or restore the site by hand. The site was not changed.';
+		if ( $this->path_exists( $journal ) || $this->path_exists( $stage ) ) {
+			$message .= ' An earlier restore left %3$s and %4$s: check the site against them before you remove them.';
+		}
+		EE::error( sprintf( $message, $app, dirname( $app_real ), $journal, $stage ) );
 	}
 
 	/**
