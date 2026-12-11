@@ -502,10 +502,21 @@ DEALLOCATE PREPARE ee_stmt;
 			$shell_command .= ' --skip-plugins --skip-themes ';
 		}
 		$shell_command .= $command;
-		$output        = EE::launch( $this->get_ee_shell_command( $shell_command ) );
+		$output        = $this->launch_ee_shell( $shell_command );
 		$clean_output  = trim( $output->stdout );
 
 		return empty( $clean_output ) ? '-' : $clean_output;
+	}
+
+	/**
+	 * Run $command through `ee shell` from EE_ROOT_DIR: a child ee reads ee.yml upward from its cwd, which must never be the site's.
+	 *
+	 * @param string $command Command for the site's shell.
+	 *
+	 * @return \EE\ProcessRun
+	 */
+	private function launch_ee_shell( $command ) {
+		return EE::launch( $this->get_ee_shell_command( $command ), false, true, [], null, EE_ROOT_DIR );
 	}
 
 	/**
@@ -942,7 +953,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$backup_command = sprintf( 'mysqldump --defaults-extra-file=%s --skip-ssl --single-transaction %s > /var/www/%s/%s', $this->write_mysql_defaults_file(), $this->get_shell_safe_db_name(), self::RESTORE_STAGE_DIR, $sql_filename );
 		// Checked: the redirect creates the file even when mysqldump fails (e.g. it can't read the option file).
-		$result = EE::launch( $this->get_ee_shell_command( $backup_command ) );
+		$result = $this->launch_ee_shell( $backup_command );
 		$this->remove_mysql_defaults_files();
 
 		clearstatcache();
@@ -1296,14 +1307,16 @@ DEALLOCATE PREPARE ee_stmt;
 	private function write_scratch_file( $name, $content ) {
 		$file = $this->prepare_scratch_dir() . '/' . $name;
 
-		// A leftover or planted entry of that name goes first: 'x' (O_EXCL) refuses to open through a symlink.
-		if ( $this->path_exists( $file ) ) {
-			unlink( $file );
+		// Replaces a leftover or planted entry of that name, a link included.
+		$write  = function ( $handle ) use ( $content ) {
+			return strlen( $content ) === fwrite( $handle, $content );
+		};
+		$placed = $this->place_file( $file, 0600, $write );
+		// A disk mounted on app/ itself: a restore refuses that layout, and a backup writes in place as it always did.
+		if ( null === $placed ) {
+			$placed = $this->write_file_in_place( $file, $write );
 		}
-		$umask  = umask( 0077 );
-		$handle = @fopen( $file, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported below.
-		umask( $umask );
-		if ( false === $handle || false === fwrite( $handle, $content ) || ! fclose( $handle ) ) {
+		if ( ! $placed ) {
 			$this->fail( sprintf( 'Could not write %s.', $file ) );
 		}
 		if ( ! $this->chown_to_site_user( $file ) ) {
@@ -1312,6 +1325,26 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		return $file;
+	}
+
+	/**
+	 * The way scratch files were written before place_file(): the leftover goes, then a new file. Weaker (fopen()'s 'x'
+	 * follows a dangling link planted in between), only for layouts where place_file() can't work.
+	 *
+	 * @param string   $file  Path in the scratch dir.
+	 * @param callable $write Gets the open handle.
+	 *
+	 * @return bool
+	 */
+	private function write_file_in_place( $file, callable $write ) {
+		if ( $this->path_exists( $file ) ) {
+			unlink( $file );
+		}
+		$umask  = umask( 0077 );
+		$handle = @fopen( $file, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
+		umask( $umask );
+
+		return false !== $handle && false !== $write( $handle ) && fclose( $handle );
 	}
 
 	/**
@@ -1387,7 +1420,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return object The finished process (stdout, stderr).
 	 */
 	private function run_checked_shell_command( $command, $error_message ) {
-		$output = EE::launch( $this->get_ee_shell_command( $command ) );
+		$output = $this->launch_ee_shell( $command );
 
 		if ( $output->return_code ) {
 			EE::error( $error_message . ' ' . trim( $output->stdout . ' ' . $output->stderr ) );
@@ -1545,11 +1578,10 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( "These mount points are inside the site directory:\n%s\nUnmount them before a restore. The site was not changed.", implode( "\n", $mounts ) ) );
 		}
 
-		if ( 0 === strpos( $stage, $this->get_restore_scratch_dir() . '/' ) ) {
-			EE::warning( 'app/ is on a filesystem of its own, so the restore stages the files inside it, where the site\'s own code can reach them.' );
-		}
 		$this->remove_scratch_dir();
-		$this->fs->remove( [ $stage, $this->get_compose_snapshot_dir() ] );
+		if ( ! $this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] ) ) {
+			EE::error( sprintf( 'Could not clear %s from an earlier restore. The site was not changed.', $stage ) );
+		}
 		$this->fs->mkdir( [ $stage . '/new', $stage . '/old' ], 0700 );
 
 		$this->restore_txn = [
@@ -1567,6 +1599,7 @@ DEALLOCATE PREPARE ee_stmt;
 	/**
 	 * Private staging dir on the filesystem of app/: on Linux the htdocs volume's own dir (root only, not in any
 	 * container), on macOS the site dir. Falls back to app/ itself when that isn't possible.
+	 * A bind mount at app/ shares the device but not the mount: rename() then copies and follows the site's links.
 	 *
 	 * @return string
 	 */
@@ -1579,12 +1612,26 @@ DEALLOCATE PREPARE ee_stmt;
 			// Both exist: realpath() resolved them.
 			$parent_stat = stat( $parent );
 			$app_stat    = stat( $app_real );
-			if ( $parent_stat['dev'] === $app_stat['dev'] && is_writable( $parent ) ) {
+			if ( $parent_stat['dev'] === $app_stat['dev'] && is_writable( $parent ) && ! in_array( $app_real, $this->get_mount_points(), true ) ) {
 				return $parent . '/' . self::RESTORE_STAGE_DIR;
 			}
 		}
 
 		return $app_dir . '/' . self::RESTORE_STAGE_DIR . '/stage';
+	}
+
+	/**
+	 * A stage inside app/ (the fallback): the site's containers can write there, so nothing in it is trusted.
+	 *
+	 * @param string $stage Stage dir, as get_restore_stage_dir() returns it or as an older journal recorded it.
+	 *
+	 * @return bool
+	 */
+	private function is_stage_in_site( $stage ) {
+		$app  = $this->get_site_app_dir();
+		$real = realpath( $app );
+
+		return 0 === strpos( $stage, $app . '/' ) || ( false !== $real && 0 === strpos( $stage, $real . '/' ) );
 	}
 
 	/**
@@ -1602,9 +1649,24 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return string[] Mount points strictly below $dir (Linux; none elsewhere).
 	 */
 	private function get_mount_points_under( $dir ) {
-		$real   = realpath( $dir );
+		$real = realpath( $dir );
+
+		return false === $real ? [] : array_values(
+			array_filter(
+				$this->get_mount_points(),
+				function ( $point ) use ( $real ) {
+					return 0 === strpos( $point, $real . '/' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * @return string[] Every mount point (Linux; none elsewhere).
+	 */
+	private function get_mount_points() {
 		$mounts = [];
-		$info   = ( false !== $real && is_readable( '/proc/self/mountinfo' ) ) ? file( '/proc/self/mountinfo', FILE_IGNORE_NEW_LINES ) : [];
+		$info   = is_readable( '/proc/self/mountinfo' ) ? file( '/proc/self/mountinfo', FILE_IGNORE_NEW_LINES ) : [];
 
 		foreach ( $info as $line ) {
 			$fields = explode( ' ', $line );
@@ -1619,9 +1681,7 @@ DEALLOCATE PREPARE ee_stmt;
 				},
 				$fields[4]
 			);
-			if ( 0 === strpos( $point, $real . '/' ) ) {
-				$mounts[] = $point;
-			}
+			$mounts[] = $point;
 		}
 
 		return $mounts;
@@ -1634,8 +1694,25 @@ DEALLOCATE PREPARE ee_stmt;
 	private function write_restore_journal() {
 		$journal = json_encode( $this->restore_txn, JSON_PRETTY_PRINT );
 		$this->fs->dumpFile( $this->get_restore_journal_file(), $journal );
-		// Second copy with the files it describes, in case EE_BACKUP_DIR is cleaned by hand.
-		$this->fs->dumpFile( $this->restore_txn['stage'] . '/journal.json', $journal );
+		// Second copy with the files it describes, in case EE_BACKUP_DIR is cleaned by hand; only where the site can't forge it.
+		if ( ! $this->is_stage_in_site( $this->restore_txn['stage'] ) ) {
+			$this->fs->dumpFile( $this->restore_txn['stage'] . '/journal.json', $journal );
+		}
+	}
+
+	/**
+	 * Journal files that may describe a restore: EE_BACKUP_DIR's, else the stage copy when the site can't write it.
+	 *
+	 * @return string[]
+	 */
+	private function get_trusted_restore_journal_files() {
+		$stage = $this->get_restore_stage_dir();
+		$files = [ $this->get_restore_journal_file() ];
+		if ( ! $this->is_stage_in_site( $stage ) ) {
+			$files[] = $stage . '/journal.json';
+		}
+
+		return $files;
 	}
 
 	/**
@@ -1644,23 +1721,21 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return array|null
 	 */
 	private function read_unfinished_restore_journal() {
-		$unfinished = null;
-		foreach ( [ $this->get_restore_journal_file(), $this->get_restore_stage_dir() . '/journal.json' ] as $file ) {
-			$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
-			if ( ! is_array( $journal ) || ! isset( $journal['stage'], $journal['pairs'], $journal['db'] ) ) {
+		foreach ( $this->get_trusted_restore_journal_files() as $file ) {
+			$journal = $this->read_restore_journal( $file );
+			if ( null === $journal ) {
 				continue;
 			}
-			// The copies are written one after the other: a kill in between leaves one committed and one not.
-			if ( ! empty( $journal['committed'] ) ) {
+			// The first readable one decides: EE_BACKUP_DIR's is written first, so it is never behind the stage copy.
+			// A committed journal, or one without its stage dir (a deleted site), leaves nothing to roll back.
+			if ( ! empty( $journal['committed'] ) || ! is_dir( $journal['stage'] ) || ! $this->restore_has_changes( $journal ) ) {
 				return null;
 			}
-			// A journal without its stage dir is from a deleted site: nothing to roll back.
-			if ( null === $unfinished && is_dir( $journal['stage'] ) ) {
-				$unfinished = $journal;
-			}
+
+			return $journal;
 		}
 
-		return null !== $unfinished && $this->restore_has_changes( $unfinished ) ? $unfinished : null;
+		return null;
 	}
 
 	/**
@@ -1981,7 +2056,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		if ( 'wp' === $this->site_data['site_type'] ) {
-			$flush = EE::launch( $this->get_ee_shell_command( 'wp cache flush --skip-plugins --skip-themes' ) );
+			$flush = $this->launch_ee_shell( 'wp cache flush --skip-plugins --skip-themes' );
 			if ( $flush->return_code ) {
 				EE::warning( 'Could not flush the WordPress object cache.' );
 			}
@@ -2007,7 +2082,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$scratch = $this->prepare_scratch_dir();
 
 		$command = sprintf( 'mysqldump --defaults-extra-file=%s --skip-ssl --single-transaction %s > /var/www/%s/db-before.sql', $this->write_mysql_defaults_file(), $this->get_shell_safe_db_name(), self::RESTORE_STAGE_DIR );
-		$result  = EE::launch( $this->get_ee_shell_command( $command ) );
+		$result  = $this->launch_ee_shell( $command );
 		$this->remove_mysql_defaults_files();
 
 		clearstatcache();
@@ -2055,15 +2130,99 @@ DEALLOCATE PREPARE ee_stmt;
 
 	private function swap_in_restore_pairs() {
 		foreach ( $this->restore_txn['pairs'] as $i => $pair ) {
-			if ( $this->path_exists( $pair['live'] ) ) {
-				$this->set_restore_pair_state( $i, 'out' );
-				$this->rename_or_fail( $pair['live'], $pair['old'] );
+			$has_new = null !== $pair['new'] && $this->path_exists( $pair['new'] );
+			// Nothing to move out of a directory that doesn't exist, and nothing to put there.
+			if ( ! $has_new && ! is_dir( dirname( $pair['live'] ) ) ) {
+				continue;
 			}
-			if ( null !== $pair['new'] && $this->path_exists( $pair['new'] ) ) {
-				$this->set_restore_pair_state( $i, 'in' );
-				$this->fs->mkdir( dirname( $pair['live'] ) );
-				$this->rename_or_fail( $pair['new'], $pair['live'] );
+			// Never exits inside: exit() skips in_live_dir()'s finally and would leave the process in the site's directory.
+			$failed = $this->in_live_dir(
+				$pair['live'],
+				function ( $name ) use ( $i, $pair, $has_new ) {
+					if ( $this->path_exists( $name ) ) {
+						$this->set_restore_pair_state( $i, 'out' );
+						if ( ! $this->rename_quietly( $name, $pair['old'] ) ) {
+							return [ $pair['live'], $pair['old'] ];
+						}
+					}
+					if ( $has_new ) {
+						$this->set_restore_pair_state( $i, 'in' );
+						if ( ! $this->rename_quietly( $pair['new'], $name ) ) {
+							return [ $pair['new'], $pair['live'] ];
+						}
+					}
+
+					return [];
+				},
+				$has_new
+			);
+			if ( null === $failed ) {
+				$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $pair['live'] ) ) );
 			}
+			if ( $failed ) {
+				$this->fail( vsprintf( 'Failed to move %s to %s.', $failed ) );
+			}
+		}
+	}
+
+	/**
+	 * Stop unless the directory of a live path (its nearest existing one) resolves inside app/: the site can make a directory
+	 * there a symlink to another site's files, which root would then move aside and delete.
+	 *
+	 * @param string $live Live path below app/.
+	 */
+	private function assert_live_path_in_app( $live ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$dir      = dirname( $live );
+		clearstatcache();
+		while ( ! $this->path_exists( $dir ) && dirname( $dir ) !== $dir ) {
+			$dir = dirname( $dir );
+		}
+		$real = realpath( $dir );
+		if ( false === $app_real || false === $real || ( $real !== $app_real && 0 !== strpos( $real, $app_real . '/' ) ) ) {
+			$this->fail( sprintf( '%s leads outside the site (a symlink to another directory?), so the restore stopped.', dirname( $live ) ) );
+		}
+	}
+
+	/**
+	 * Run $fn( basename of $live ) inside $live's directory, entered with chdir() and checked with getcwd() to be app/ or
+	 * below, so a directory the site swaps for a symlink afterwards can't redirect the relative renames $fn makes.
+	 * With $create, missing directories are made one level at a time the same way.
+	 *
+	 * @param string   $live   Live path below app/.
+	 * @param callable $fn     Gets the entry name.
+	 * @param bool     $create Create the directory when it is missing.
+	 *
+	 * @return mixed|null What $fn returned, or null when the directory is missing or not inside app/.
+	 */
+	private function in_live_dir( $live, callable $fn, $create = false ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$cwd      = getcwd();
+		$missing  = [];
+		$dir      = dirname( $live );
+		clearstatcache();
+		while ( ! is_dir( $dir ) && dirname( $dir ) !== $dir ) {
+			array_unshift( $missing, basename( $dir ) );
+			$dir = dirname( $dir );
+		}
+		$inside = function () use ( $app_real ) {
+			$here = getcwd();
+
+			return false !== $app_real && false !== $here && ( $here === $app_real || 0 === strpos( $here, $app_real . '/' ) );
+		};
+
+		try {
+			$entered = ( $create || empty( $missing ) ) && @chdir( $dir ) && $inside(); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+			foreach ( $missing as $name ) {
+				// mkdir() never follows a link at $name; chdir() would, and the check then fails.
+				$entered = $entered && ( @mkdir( $name, 0755 ) || is_dir( $name ) ) && @chdir( $name ) && $inside(); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged
+			}
+
+			return $entered ? $fn( basename( $live ) ) : null;
+		} finally {
+			// Never left in the site's directory, also when the starting one is gone.
+			chdir( false !== $cwd && is_dir( $cwd ) ? $cwd : EE_ROOT_DIR );
+			clearstatcache();
 		}
 	}
 
@@ -2077,6 +2236,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @param string|null $new  Staged replacement; none = the live entry is removed.
 	 */
 	private function add_restore_pair( $live, $new = null ) {
+		$this->assert_live_path_in_app( $live );
 		$this->restore_txn['pairs'][] = [
 			'live'  => $live,
 			'new'   => $new,
@@ -2092,13 +2252,15 @@ DEALLOCATE PREPARE ee_stmt;
 		$this->restore_txn['committed'] = true;
 		$this->write_restore_journal();
 		$this->restore_txn = null;
-		try {
-			// The previous files go first: a kill in the middle must not leave them without the (committed) journal.
-			$this->fs->remove( [ $stage . '/old', $stage . '/new' ] );
-			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $stage, $this->get_compose_snapshot_dir() ] );
-		} catch ( \Throwable $e ) {
-			EE::warning( sprintf( 'Could not remove the previous site files in %s: %s', $stage, $e->getMessage() ) );
+		// The previous files go first: a kill in the middle must not leave them without the (committed) journal.
+		if ( ! $this->remove_paths( [ $stage . '/old', $stage . '/new' ] ) ) {
+			EE::warning( sprintf( 'Could not remove the previous site files in %s.', $stage ) );
+
+			return;
+		}
+		$this->remove_scratch_dir();
+		if ( ! $this->remove_restore_state( $stage ) ) {
+			EE::warning( sprintf( 'Could not remove %s.', $stage ) );
 		}
 	}
 
@@ -2120,7 +2282,9 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 		if ( ! empty( $txn['conf'] ) ) {
 			$saved = $txn['stage'] . '/config-before/nginx';
-			if ( is_dir( $saved ) && ! EE::exec( sprintf( 'rsync -a --ignore-times --delete %s/ %s/', escapeshellarg( $saved ), escapeshellarg( $config_dir . '/nginx' ) ) ) ) {
+			// No links: EE puts none in the nginx config, and root would follow them there later.
+			$rsync = sprintf( 'rsync -a --no-links --ignore-times --delete %s/ %s/', escapeshellarg( $saved ), escapeshellarg( $config_dir . '/nginx' ) );
+			if ( is_dir( $saved ) && ! EE::exec( $rsync ) ) {
 				EE::warning( 'Could not put back the nginx configuration.' );
 				$ok = false;
 			}
@@ -2132,17 +2296,37 @@ DEALLOCATE PREPARE ee_stmt;
 
 		for ( $i = count( $txn['pairs'] ) - 1; $i >= 0; $i-- ) {
 			$pair = $txn['pairs'][ $i ];
-			if ( 'in' === $pair['state'] && $this->path_exists( $pair['live'] ) && ! $this->path_exists( $pair['new'] ) ) {
-				$this->fs->mkdir( dirname( $pair['new'] ) );
-				$ok = $this->rename_quietly( $pair['live'], $pair['new'] ) && $ok;
+			if ( 'in' !== $pair['state'] && ! $this->path_exists( $pair['old'] ) ) {
+				continue;
 			}
-			if ( $this->path_exists( $pair['old'] ) ) {
-				// Something (a running request) recreated the live path between the two renames: move it aside.
-				if ( $this->path_exists( $pair['live'] ) ) {
-					$this->rename_quietly( $pair['live'], $txn['stage'] . '/displaced-' . $i );
+			// Nothing saved, and what was put in went with its directory (a release dir removed since): nothing to undo.
+			if ( ! $this->path_exists( $pair['old'] ) && ! $this->path_exists( dirname( $pair['live'] ) ) ) {
+				continue;
+			}
+			$undone = $this->in_live_dir(
+				$pair['live'],
+				function ( $name ) use ( $i, $pair, $txn ) {
+					$undone = true;
+					if ( 'in' === $pair['state'] && $this->path_exists( $name ) && null !== $pair['new'] && ! $this->path_exists( $pair['new'] ) ) {
+						$this->fs->mkdir( dirname( $pair['new'] ) );
+						$undone = $this->rename_quietly( $name, $pair['new'] );
+					}
+					if ( $this->path_exists( $pair['old'] ) ) {
+						// Something (a running request) recreated the live path between the two renames: move it aside.
+						if ( $this->path_exists( $name ) ) {
+							$this->rename_quietly( $name, $txn['stage'] . '/displaced-' . $i );
+						}
+						$undone = ! $this->path_exists( $name ) && $this->rename_quietly( $pair['old'], $name ) && $undone;
+					}
+
+					return $undone;
 				}
-				$ok = ! $this->path_exists( $pair['live'] ) && $this->rename_quietly( $pair['old'], $pair['live'] ) && $ok;
+			);
+			// Never through a directory that now leads outside the site: kept in the stage, which then stays.
+			if ( null === $undone ) {
+				EE::warning( sprintf( 'Did not put back %s: %s is missing or leads outside the site.', $pair['live'], dirname( $pair['live'] ) ) );
 			}
+			$ok = true === $undone && $ok;
 		}
 
 		if ( 'importing' === $txn['db'] ) {
@@ -2150,7 +2334,8 @@ DEALLOCATE PREPARE ee_stmt;
 			$result  = null;
 			$saved  = $txn['stage'] . '/db-before.sql';
 			$view   = $scratch . '/db-before.sql';
-			if ( ! file_exists( $saved ) && file_exists( $view ) ) {
+			// Older versions left the dump only in the scratch dir, where the site can put a link instead.
+			if ( ! $this->path_exists( $saved ) && is_file( $view ) && ! is_link( $view ) ) {
 				$this->rename_quietly( $view, $saved );
 			}
 			if ( $this->path_exists( $view ) ) {
@@ -2158,14 +2343,20 @@ DEALLOCATE PREPARE ee_stmt;
 			}
 			// Read-only for the container; a kill during the import still leaves the copy in the stage. The mode is set
 			// on the stage's own file (same inode), never through the path the site user can replace.
-			if ( file_exists( $saved ) && chmod( $saved, 0644 ) && ( @link( $saved, $view ) || $this->copy_to_new_file( $saved, $view ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
+			$dump_ok = is_file( $saved ) && ! is_link( $saved ) && chmod( $saved, 0644 );
+			$copy    = function ( $handle ) use ( $saved ) {
+				$in = fopen( $saved, 'r' );
+
+				return false !== $in && false !== stream_copy_to_stream( $in, $handle ) && fclose( $in );
+			};
+			if ( $dump_ok && ( @link( $saved, $view ) || $this->place_file( $view, 0644, $copy ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
 				// Checked again here: no EE::error() may run in a shutdown handler.
 				if ( ! preg_match( self::SHELL_SAFE_DB_NAME, (string) $this->site_data['db_name'] ) ) {
 					throw new \RuntimeException( 'The database name is not supported for restore.' );
 				}
 				$reset   = $this->write_scratch_file( 'db-reset.sql', self::DB_RESET_SQL );
 				$command = sprintf( 'mysql --defaults-extra-file=%1$s --skip-ssl %2$s < /var/www/%3$s/db-reset.sql 2>&1 && mysql --defaults-extra-file=%1$s --loose-skip-print-query-on-error --skip-ssl %2$s < /var/www/%3$s/db-before.sql 2>&1', $this->write_mysql_defaults_file(), $this->site_data['db_name'], self::RESTORE_STAGE_DIR );
-				$result  = EE::launch( $this->get_ee_shell_command( $command ) );
+				$result  = $this->launch_ee_shell( $command );
 				$this->remove_mysql_defaults_files();
 				foreach ( [ $view, $reset ] as $file ) {
 					if ( $this->path_exists( $file ) ) {
@@ -2184,7 +2375,11 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->remove_sid_settings_copy( $txn );
 			$this->restore_txn = null;
 			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $txn['stage'], $this->get_compose_snapshot_dir() ] );
+			$journal = $this->get_restore_journal_file();
+			// The journal first: a rollback replayed over a half-removed stage could move the put-back files away.
+			if ( ! $this->remove_paths( [ $journal, $txn['stage'], $this->get_compose_snapshot_dir() ] ) ) {
+				EE::warning( sprintf( 'The site was rolled back, but %s or %s could not be removed.', $journal, $txn['stage'] ) );
+			}
 		}
 
 		return $ok;
@@ -2197,7 +2392,7 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function remove_sid_settings_copy( array $txn ) {
 		$file = $txn['sid_copy'] ?? null;
-		// The journal may be the stage's copy, which the site can write when the stage is inside app/: only the exact path the restore writes.
+		// The journal is read back from disk: only the exact path the restore writes.
 		$shape = '#^' . preg_quote( EE_BACKUP_DIR . '/', '#' ) . 'session-sid-settings-[0-9]+-[0-9]+-restore-[0-9]+/' . preg_quote( (string) $this->site_data['site_url'], '#' ) . '/php\.ini\z#';
 		if ( ! is_string( $file ) || false !== strpos( $file, '..' ) || ! preg_match( $shape, $file ) ) {
 			return;
@@ -2225,6 +2420,8 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	public function rollback_restore_on_shutdown() {
 		$this->in_shutdown = true;
+		// An exit may have left the process anywhere, also in the site's directory, where child ee processes would read its ee.yml.
+		chdir( EE_ROOT_DIR );
 		try {
 			$this->rollback_unfinished_restore();
 		} catch ( \Throwable $e ) {
@@ -2247,7 +2444,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		if ( ! $this->restore_has_changes( $this->restore_txn ) ) {
 			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $this->restore_txn['stage'] ] );
+			$this->remove_paths( [ $this->get_restore_journal_file(), $this->restore_txn['stage'] ] );
 			$this->restore_txn = null;
 			EE::log( 'The site was not changed.' );
 
@@ -2298,15 +2495,57 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
+	 * @param string $file Journal file.
+	 *
+	 * @return array|null The journal, or null when it is missing or not one a rollback can use.
+	 */
+	private function read_restore_journal( $file ) {
+		$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
+		$shape_ok = is_array( $journal ) && is_string( $journal['stage'] ?? null ) && is_array( $journal['pairs'] ?? null );
+		// The rollback walks the pairs by index.
+		$types_ok = $shape_ok && is_string( $journal['db'] ?? null ) && is_bool( $journal['committed'] ?? false );
+		if ( ! $types_ok || array_values( $journal['pairs'] ) !== $journal['pairs'] ) {
+			return null;
+		}
+		foreach ( $journal['pairs'] as $pair ) {
+			$paths_ok = is_array( $pair ) && is_string( $pair['live'] ?? null ) && is_string( $pair['old'] ?? null ) && is_string( $pair['state'] ?? null );
+			if ( ! $paths_ok || ! array_key_exists( 'new', $pair ) || ! ( null === $pair['new'] || is_string( $pair['new'] ) ) ) {
+				return null;
+			}
+		}
+
+		return $journal;
+	}
+
+	/**
 	 * Roll back a restore that was killed before it finished (its journal is left in EE_BACKUP_DIR).
 	 */
 	private function recover_interrupted_restore() {
+		$this->refuse_stage_inside_site();
 		$journal_file = $this->get_restore_journal_file();
 		$journal      = $this->read_unfinished_restore_journal();
 		$stage        = $this->get_restore_stage_dir();
 
-		if ( null === $journal && ! empty( $this->list_dir( $stage . '/old' ) ) && ! is_file( $stage . '/journal.json' ) ) {
-			EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
+		// Written when the stage was inside app/ (an older version, or before the disk moved): never rolled back from there.
+		if ( null !== $journal && $this->is_stage_in_site( $journal['stage'] ) ) {
+			$message = 'An earlier restore of this site did not finish, and its files are in %s, inside the site, where its own code can'
+				. ' change them, so EE does not roll it back. Check the site against %s and that directory, remove both and run the restore again.';
+			EE::error( sprintf( $message, $journal['stage'], $journal_file ) );
+		}
+
+		// An unreadable journal counts as none, so what a rollback would need (previous files, database, config) is kept.
+		$trusted  = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
+		$previous = array_filter(
+			[
+				'old/'           => ! empty( $this->list_dir( $stage . '/old' ) ),
+				'db-before.sql'  => $this->path_exists( $stage . '/db-before.sql' ),
+				'config-before/' => $this->path_exists( $stage . '/config-before' ),
+			]
+		);
+		if ( null === $journal && empty( $trusted ) && ! empty( $previous ) ) {
+			$message = 'An earlier restore left the previous site files, database or config (%1$s) in %2$s without a journal.'
+				. ' Check them, put back what is missing, remove %2$s and run the restore again.';
+			EE::error( sprintf( $message, implode( ', ', array_keys( $previous ) ), $stage ) );
 		}
 
 		if ( null !== $journal ) {
@@ -2320,7 +2559,33 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		$this->remove_scratch_dir();
-		$this->fs->remove( [ $journal_file, $stage, $this->get_compose_snapshot_dir() ] );
+		$this->remove_restore_state( $stage );
+	}
+
+	/**
+	 * Refuse a restore that would stage inside app/: the site's code can swap that stage, and the restore and its rollback
+	 * would then move, read and chmod the site's files and links as root.
+	 */
+	private function refuse_stage_inside_site() {
+		$stage = $this->get_restore_stage_dir();
+		if ( ! $this->is_stage_in_site( $stage ) ) {
+			return;
+		}
+		$app      = $this->get_site_app_dir();
+		$app_real = realpath( $app );
+		if ( false === $app_real ) {
+			EE::error( sprintf( '%s is missing, so there is nothing to restore into. The site was not changed.', $app ) );
+		}
+		$journal = $this->get_restore_journal_file();
+		$message = '%1$s (%2$s) is a mount point of its own, or %3$s is not writable, so a restore would stage the site\'s files inside'
+			. ' the site, where its own code can change them before EE uses them as root. Put %2$s and %3$s on one filesystem (mount the'
+			. ' disk on %3$s instead of on %2$s), or restore the site by hand. The site was not changed.';
+		// The files of an earlier restore are where its journal says, which may not be today's stage.
+		$left = $this->read_restore_journal( $journal )['stage'] ?? $stage;
+		if ( $this->path_exists( $journal ) || $this->path_exists( $left ) ) {
+			$message .= ' An earlier restore left %4$s and %5$s: check the site against them before you remove them.';
+		}
+		EE::error( sprintf( $message, $app, $app_real, dirname( $app_real ), $journal, $left ) );
 	}
 
 	/**
@@ -2330,7 +2595,10 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( null !== $this->read_unfinished_restore_journal() ) {
 			$this->capture_error( 'An interrupted restore left the site in an inconsistent state', self::ERROR_TYPE_VALIDATION, 1004 );
 			$this->release_site_lock();
-			EE::error( sprintf( 'An earlier restore of %1$s did not finish, so the site may be half restored. Run `ee site restore %1$s` (optionally with --id=<backup-id>): it rolls the earlier restore back first and then restores that backup (by default this host\'s newest). Then back up again.', $this->site_data['site_url'] ) );
+			$message = 'An earlier restore of %1$s did not finish, so the site may be half restored. Run `ee site restore %1$s` (optionally'
+				. ' with --id=<backup-id>): it rolls the earlier restore back first and then restores that backup (by default this host\'s'
+				. ' newest); if it refuses, follow its message. Then back up again.';
+			EE::error( sprintf( $message, $this->site_data['site_url'] ) );
 		}
 	}
 
@@ -2347,15 +2615,88 @@ DEALLOCATE PREPARE ee_stmt;
 		return false;
 	}
 
+	/**
+	 * Create the site's public dir (0755) inside app/, never through a symlink the site put on the way.
+	 */
+	private function prepare_public_dir() {
+		$public = $this->site_data['site_fs_path'] . '/app/' . str_replace( '/var/www/', '', $this->site_data['site_container_fs_path'] );
+		// Run inside the dir itself: '.' can't be a symlink swapped in.
+		$made = $this->in_live_dir(
+			$public . '/.',
+			function ( $here ) {
+				return chmod( $here, 0755 );
+			},
+			true
+		);
+		if ( null === $made ) {
+			EE::error( sprintf( '%s is not a directory inside the site (a symlink to another directory?). The site was not changed.', $public ) );
+		}
+		if ( ! $made ) {
+			EE::error( sprintf( 'Could not set the mode of %s to 0755.', $public ) );
+		}
+	}
+
 	private function ensure_wp_cli_yml() {
 		$container_fs_path = rtrim( str_replace( '/var/www/', '', $this->site_data['site_container_fs_path'] ), '/' );
 		$wp_cli_yml_path   = ltrim( str_replace( 'htdocs', '', $container_fs_path ), '/' );
 
-		$file = $this->site_data['site_fs_path'] . '/app/htdocs/wp-cli.yml';
-		// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
-		if ( ! empty( $wp_cli_yml_path ) && ! ( is_file( $file ) && preg_match( '/^path:/m', (string) file_get_contents( $file ) ) ) ) {
-			$this->fs->dumpFile( $file, "path: $wp_cli_yml_path/" );
+		if ( empty( $wp_cli_yml_path ) ) {
+			return;
 		}
+		$file    = $this->site_data['site_fs_path'] . '/app/htdocs/wp-cli.yml';
+		$written = $this->in_live_dir(
+			$file,
+			function ( $name ) use ( $wp_cli_yml_path ) {
+				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
+				if ( $this->wp_cli_yml_sets_path( $name ) ) {
+					return true;
+				}
+
+				$placed = $this->place_file(
+					$name,
+					0644,
+					function ( $handle ) use ( $wp_cli_yml_path ) {
+						$line = "path: $wp_cli_yml_path/";
+
+						return strlen( $line ) === fwrite( $handle, $line );
+					}
+				);
+
+				return null === $placed ? 'mount' : $placed;
+			},
+			true
+		);
+		if ( 'mount' === $written ) {
+			EE::error( sprintf( '%s is on a mount of its own inside the site. Unmount it before a restore. The site was not changed.', dirname( $file ) ) );
+		}
+		if ( null === $written ) {
+			$this->fail( sprintf( '%s is not a directory inside the site (a symlink to another directory?), so the restore stopped.', dirname( $file ) ) );
+		}
+		if ( ! $written ) {
+			$this->fail( sprintf( 'Could not write %s.', $file ) );
+		}
+	}
+
+	/**
+	 * Whether the site's wp-cli.yml sets a path, read only from the regular file lstat() saw (the site can swap the entry for
+	 * a link or a FIFO in between) and only its first 64 KiB.
+	 */
+	private function wp_cli_yml_sets_path( $name ) {
+		$seen = @lstat( $name ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+		if ( false === $seen || 0100000 !== ( $seen['mode'] & 0170000 ) ) {
+			return false;
+		}
+		// 'n' opens with O_NONBLOCK, so a FIFO swapped in can't block the restore.
+		$handle = @fopen( $name, 'rn' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+		if ( false === $handle ) {
+			return false;
+		}
+		$opened = fstat( $handle );
+		$same   = false !== $opened && $opened['dev'] === $seen['dev'] && $opened['ino'] === $seen['ino'];
+		$text   = $same ? (string) stream_get_contents( $handle, 65536 ) : '';
+		fclose( $handle );
+
+		return 1 === preg_match( '/^path:/m', $text );
 	}
 
 	private function exec_or_fail( $command, $error_message ) {
@@ -2365,7 +2706,43 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * copy() without following a symlink at $to, which the site user can put at that name in the scratch dir.
+	 * Put a new file at $target in a site-writable dir: written next to app/ (root's, same filesystem), then renamed in.
+	 * Never opened there: fopen() re-resolves the path string and its 'x' follows a dangling link; rename() follows none.
+	 *
+	 * @param string   $target Path of the new file (relative to the cwd, or a pinned path).
+	 * @param int      $mode   Mode of the new file.
+	 * @param callable $write  Gets the open handle; returns false on failure.
+	 *
+	 * @return bool|null Null when $target is on another mount than app/'s directory, so nothing was tried.
+	 */
+	private function place_file( $target, $mode, callable $write ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$dir      = false === $app_real ? '' : dirname( $app_real );
+		$here     = realpath( dirname( $target ) );
+		// Across mounts rename() falls back to a copy, which opens $target by path; a bind mount keeps the device number.
+		if ( '' === $dir || false === $here || stat( $dir )['dev'] !== stat( $here )['dev'] ) {
+			return null;
+		}
+		foreach ( $this->get_mount_points() as $point ) {
+			if ( $point === $app_real || ( 0 === strpos( $point, $app_real . '/' ) && 0 === strpos( $here . '/', $point . '/' ) ) ) {
+				return null;
+			}
+		}
+		$tmp    = $dir . '/.ee-new-' . bin2hex( random_bytes( 8 ) );
+		$umask  = umask( 0777 & ~$mode );
+		$handle = @fopen( $tmp, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
+		umask( $umask );
+		$ok = false !== $handle && false !== $write( $handle );
+		$ok = false !== $handle && fclose( $handle ) && $ok && $this->rename_quietly( $tmp, $target );
+		if ( ! $ok && $this->path_exists( $tmp ) ) {
+			unlink( $tmp );
+		}
+
+		return $ok;
+	}
+
+	/**
+	 * copy() to a new file in a root-owned place ('x' refuses an existing file, but not a dangling symlink).
 	 *
 	 * @param string $from Source.
 	 * @param string $to   New file.
@@ -2377,11 +2754,31 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( false === $in ) {
 			return false;
 		}
-		$out = @fopen( $to, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- 'x' refuses any existing name.
+		$out = @fopen( $to, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- callers report the failure.
 		$ok  = false !== $out && false !== stream_copy_to_stream( $in, $out );
 		fclose( $in );
 
 		return false !== $out && fclose( $out ) && $ok;
+	}
+
+	/**
+	 * rm -rf: it never follows a symlink, not even one the site swaps into a moved-aside directory while it runs, where
+	 * Symfony's remove() checks a path and then descends through it.
+	 *
+	 * @param string[] $paths Paths.
+	 *
+	 * @return bool
+	 */
+	private function remove_paths( array $paths ) {
+		return EE::exec( 'rm -rf -- ' . implode( ' ', array_map( 'escapeshellarg', $paths ) ) );
+	}
+
+	/**
+	 * After a commit, or with nothing to roll back: the stage goes first, so a kill in between can't leave an uncommitted
+	 * stage copy of the journal without the committed one in EE_BACKUP_DIR.
+	 */
+	private function remove_restore_state( $stage ) {
+		return $this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] ) && $this->remove_paths( [ $this->get_restore_journal_file() ] );
 	}
 
 	private function rename_or_fail( $from, $to ) {
@@ -3066,12 +3463,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 
-		$container_fs_path = $this->site_data['site_container_fs_path'];
-		$container_fs_path = str_replace( '/var/www/', '', $container_fs_path );
-		$site_dir          = $this->site_data['site_fs_path'] . '/app/' . $container_fs_path;
-
-		$this->fs->mkdir( $site_dir );
-		$this->fs->chmod( $site_dir, 0755 );
+		$this->prepare_public_dir();
 
 		if ( 'wp' === $this->site_data['site_type'] ) {
 			$this->ensure_wp_cli_yml();
@@ -3140,7 +3532,7 @@ DEALLOCATE PREPARE ee_stmt;
 		$defaults_file = $this->write_mysql_defaults_file();
 		$command       = sprintf( 'mysql --defaults-extra-file=%s --skip-ssl < /var/www/htdocs/db_size_query.sql', $defaults_file );
 
-		$output = EE::launch( $this->get_ee_shell_command( $command ) );
+		$output = $this->launch_ee_shell( $command );
 
 
 		$this->fs->remove( $query_file );
