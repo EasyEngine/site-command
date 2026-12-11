@@ -509,13 +509,6 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * Build a child `ee shell` command that runs the current EE binary, not whatever `ee` is on PATH.
-	 *
-	 * @param string $command Command to run inside the site's php container.
-	 *
-	 * @return string
-	 */
-	/**
 	 * Run $command through `ee shell` from EE_ROOT_DIR: a child ee reads ee.yml upward from its cwd, which must never be the site's.
 	 *
 	 * @param string $command Command for the site's shell.
@@ -526,6 +519,13 @@ DEALLOCATE PREPARE ee_stmt;
 		return EE::launch( $this->get_ee_shell_command( $command ), false, true, [], null, EE_ROOT_DIR );
 	}
 
+	/**
+	 * Build a child `ee shell` command that runs the current EE binary, not whatever `ee` is on PATH.
+	 *
+	 * @param string $command Command to run inside the site's php container.
+	 *
+	 * @return string
+	 */
 	private function get_ee_shell_command( $command ) {
 		$ee_script = class_exists( 'Phar' ) ? \Phar::running( false ) : '';
 		if ( '' === $ee_script ) {
@@ -1307,14 +1307,15 @@ DEALLOCATE PREPARE ee_stmt;
 	private function write_scratch_file( $name, $content ) {
 		$file = $this->prepare_scratch_dir() . '/' . $name;
 
-		// A leftover or planted entry of that name goes first: 'x' (O_EXCL) refuses to open through a symlink.
-		if ( $this->path_exists( $file ) ) {
-			unlink( $file );
-		}
-		$umask  = umask( 0077 );
-		$handle = @fopen( $file, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported below.
-		umask( $umask );
-		if ( false === $handle || false === fwrite( $handle, $content ) || ! fclose( $handle ) ) {
+		// Replaces a leftover or planted entry of that name, a link included.
+		$placed = $this->place_file(
+			$file,
+			0600,
+			function ( $handle ) use ( $content ) {
+				return fwrite( $handle, $content );
+			}
+		);
+		if ( ! $placed ) {
 			$this->fail( sprintf( 'Could not write %s.', $file ) );
 		}
 		if ( ! $this->chown_to_site_user( $file ) ) {
@@ -2318,7 +2319,12 @@ DEALLOCATE PREPARE ee_stmt;
 			// Read-only for the container; a kill during the import still leaves the copy in the stage. The mode is set
 			// on the stage's own file (same inode), never through the path the site user can replace.
 			$dump_ok = is_file( $saved ) && ! is_link( $saved ) && chmod( $saved, 0644 );
-			if ( $dump_ok && ( @link( $saved, $view ) || $this->copy_to_new_file( $saved, $view ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
+			$copy    = function ( $handle ) use ( $saved ) {
+				$in = fopen( $saved, 'r' );
+
+				return false !== $in && false !== stream_copy_to_stream( $in, $handle ) && fclose( $in );
+			};
+			if ( $dump_ok && ( @link( $saved, $view ) || $this->place_file( $view, 0644, $copy ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
 				// Checked again here: no EE::error() may run in a shutdown handler.
 				if ( ! preg_match( self::SHELL_SAFE_DB_NAME, (string) $this->site_data['db_name'] ) ) {
 					throw new \RuntimeException( 'The database name is not supported for restore.' );
@@ -2608,20 +2614,19 @@ DEALLOCATE PREPARE ee_stmt;
 		$written = $this->in_live_dir(
 			$file,
 			function ( $name ) use ( $wp_cli_yml_path ) {
-				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
-				if ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name ) ) ) {
+				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept. The site owns
+				// it: only its first 64 KiB are read.
+				if ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name, false, null, 0, 65536 ) ) ) {
 					return true;
 				}
-				// The site owns this dir: 'x' (O_EXCL) never writes through a link it puts at the temp name, and nothing is
-				// chmodded by path. The rename replaces a link at wp-cli.yml itself.
-				$tmp  = '.wp-cli.yml.' . bin2hex( random_bytes( 6 ) );
-				$file = @fopen( $tmp, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
-				$ok   = false !== $file && false !== fwrite( $file, "path: $wp_cli_yml_path/" ) && fclose( $file ) && $this->rename_quietly( $tmp, $name );
-				if ( ! $ok && false !== $file && $this->path_exists( $tmp ) ) {
-					unlink( $tmp );
-				}
 
-				return $ok;
+				return $this->place_file(
+					$name,
+					0644,
+					function ( $handle ) use ( $wp_cli_yml_path ) {
+						return fwrite( $handle, "path: $wp_cli_yml_path/" );
+					}
+				);
 			},
 			true
 		);
@@ -2640,7 +2645,38 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * copy() without following a symlink at $to, which the site user can put at that name in the scratch dir.
+	 * Put a new file at $target in a site-writable dir: written next to app/ (root's, same filesystem), then renamed in.
+	 * Never opened there: fopen() re-resolves the path string and its 'x' follows a dangling link; rename() follows none.
+	 *
+	 * @param string   $target Path of the new file (relative to the cwd, or a pinned path).
+	 * @param int      $mode   Mode of the new file.
+	 * @param callable $write  Gets the open handle; returns false on failure.
+	 *
+	 * @return bool
+	 */
+	private function place_file( $target, $mode, callable $write ) {
+		$app_real = realpath( $this->get_site_app_dir() );
+		$dir      = false === $app_real ? '' : dirname( $app_real );
+		$here     = @stat( dirname( $target ) ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- false is the answer.
+		// Across filesystems rename() falls back to a copy, which opens $target by path.
+		if ( '' === $dir || false === $here || stat( $dir )['dev'] !== $here['dev'] ) {
+			return false;
+		}
+		$tmp    = $dir . '/.ee-new-' . bin2hex( random_bytes( 8 ) );
+		$umask  = umask( 0777 & ~$mode );
+		$handle = @fopen( $tmp, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- reported by the caller.
+		umask( $umask );
+		$ok = false !== $handle && false !== $write( $handle );
+		$ok = false !== $handle && fclose( $handle ) && $ok && $this->rename_quietly( $tmp, $target );
+		if ( ! $ok && $this->path_exists( $tmp ) ) {
+			unlink( $tmp );
+		}
+
+		return $ok;
+	}
+
+	/**
+	 * copy() to a new file in a root-owned place ('x' refuses an existing file, but not a dangling symlink).
 	 *
 	 * @param string $from Source.
 	 * @param string $to   New file.
@@ -2652,7 +2688,7 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( false === $in ) {
 			return false;
 		}
-		$out = @fopen( $to, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- 'x' refuses any existing name.
+		$out = @fopen( $to, 'x' ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- callers report the failure.
 		$ok  = false !== $out && false !== stream_copy_to_stream( $in, $out );
 		fclose( $in );
 
