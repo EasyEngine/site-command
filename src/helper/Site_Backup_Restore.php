@@ -1546,7 +1546,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		$this->remove_scratch_dir();
-		$this->fs->remove( [ $stage, $this->get_compose_snapshot_dir() ] );
+		$this->remove_paths( [ $stage, $this->get_compose_snapshot_dir() ] );
 		$this->fs->mkdir( [ $stage . '/new', $stage . '/old' ], 0700 );
 
 		$this->restore_txn = [
@@ -2206,13 +2206,15 @@ DEALLOCATE PREPARE ee_stmt;
 		$this->restore_txn['committed'] = true;
 		$this->write_restore_journal();
 		$this->restore_txn = null;
-		try {
-			// The previous files go first: a kill in the middle must not leave them without the (committed) journal.
-			$this->fs->remove( [ $stage . '/old', $stage . '/new' ] );
-			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $stage, $this->get_compose_snapshot_dir() ] );
-		} catch ( \Throwable $e ) {
-			EE::warning( sprintf( 'Could not remove the previous site files in %s: %s', $stage, $e->getMessage() ) );
+		// The previous files go first: a kill in the middle must not leave them without the (committed) journal.
+		if ( ! $this->remove_paths( [ $stage . '/old', $stage . '/new' ] ) ) {
+			EE::warning( sprintf( 'Could not remove the previous site files in %s.', $stage ) );
+
+			return;
+		}
+		$this->remove_scratch_dir();
+		if ( ! $this->remove_paths( [ $this->get_restore_journal_file(), $stage, $this->get_compose_snapshot_dir() ] ) ) {
+			EE::warning( sprintf( 'Could not remove %s.', $stage ) );
 		}
 	}
 
@@ -2318,7 +2320,7 @@ DEALLOCATE PREPARE ee_stmt;
 			$this->remove_sid_settings_copy( $txn );
 			$this->restore_txn = null;
 			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $txn['stage'], $this->get_compose_snapshot_dir() ] );
+			$this->remove_paths( [ $this->get_restore_journal_file(), $txn['stage'], $this->get_compose_snapshot_dir() ] );
 		}
 
 		return $ok;
@@ -2381,7 +2383,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		if ( ! $this->restore_has_changes( $this->restore_txn ) ) {
 			$this->remove_scratch_dir();
-			$this->fs->remove( [ $this->get_restore_journal_file(), $this->restore_txn['stage'] ] );
+			$this->remove_paths( [ $this->get_restore_journal_file(), $this->restore_txn['stage'] ] );
 			$this->restore_txn = null;
 			EE::log( 'The site was not changed.' );
 
@@ -2494,7 +2496,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		$this->remove_scratch_dir();
-		$this->fs->remove( [ $journal_file, $stage, $this->get_compose_snapshot_dir() ] );
+		$this->remove_paths( [ $journal_file, $stage, $this->get_compose_snapshot_dir() ] );
 	}
 
 	/**
@@ -2615,6 +2617,18 @@ DEALLOCATE PREPARE ee_stmt;
 		fclose( $in );
 
 		return false !== $out && fclose( $out ) && $ok;
+	}
+
+	/**
+	 * rm -rf: it never follows a symlink, not even one the site swaps into a moved-aside directory while it runs, where
+	 * Symfony's remove() checks a path and then descends through it.
+	 *
+	 * @param string[] $paths Paths.
+	 *
+	 * @return bool
+	 */
+	private function remove_paths( array $paths ) {
+		return EE::exec( 'rm -rf -- ' . implode( ' ', array_map( 'escapeshellarg', $paths ) ) );
 	}
 
 	private function rename_or_fail( $from, $to ) {
