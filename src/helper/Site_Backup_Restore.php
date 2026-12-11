@@ -2441,12 +2441,13 @@ DEALLOCATE PREPARE ee_stmt;
 	private function read_restore_journal( $file ) {
 		$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
 		$shape_ok = is_array( $journal ) && is_string( $journal['stage'] ?? null ) && is_array( $journal['pairs'] ?? null );
-		if ( ! $shape_ok || ! is_string( $journal['db'] ?? null ) ) {
+		// The rollback walks the pairs by index.
+		if ( ! $shape_ok || ! is_string( $journal['db'] ?? null ) || array_values( $journal['pairs'] ) !== $journal['pairs'] ) {
 			return null;
 		}
 		foreach ( $journal['pairs'] as $pair ) {
 			$paths_ok = is_array( $pair ) && is_string( $pair['live'] ?? null ) && is_string( $pair['old'] ?? null ) && is_string( $pair['state'] ?? null );
-			if ( ! $paths_ok || ! ( null === $pair['new'] || is_string( $pair['new'] ) ) ) {
+			if ( ! $paths_ok || ! array_key_exists( 'new', $pair ) || ! ( null === $pair['new'] || is_string( $pair['new'] ) ) ) {
 				return null;
 			}
 		}
@@ -2514,13 +2515,15 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( '%s is missing, so there is nothing to restore into. The site was not changed.', $app ) );
 		}
 		$journal = $this->get_restore_journal_file();
-		$message = '%1$s (%2$s) is a mount point of its own, or its parent directory is not writable, so a restore would stage the'
-			. ' site\'s files inside the site, where its own code can change them before EE uses them as root. Mount the disk one level'
-			. ' up, on the directory that holds app/, or restore the site by hand. The site was not changed.';
-		if ( $this->path_exists( $journal ) || $this->path_exists( $stage ) ) {
-			$message .= ' An earlier restore left %3$s and %4$s: check the site against them before you remove them.';
+		$message = '%1$s (%2$s) is a mount point of its own, or %3$s is not writable, so a restore would stage the site\'s files inside'
+			. ' the site, where its own code can change them before EE uses them as root. Put %2$s and %3$s on one filesystem (mount the'
+			. ' disk on %3$s instead of on %2$s), or restore the site by hand. The site was not changed.';
+		// The files of an earlier restore are where its journal says, which may not be today's stage.
+		$left = $this->read_restore_journal( $journal )['stage'] ?? $stage;
+		if ( $this->path_exists( $journal ) || $this->path_exists( $left ) ) {
+			$message .= ' An earlier restore left %4$s and %5$s: check the site against them before you remove them.';
 		}
-		EE::error( sprintf( $message, $app, $app_real, $journal, $stage ) );
+		EE::error( sprintf( $message, $app, $app_real, dirname( $app_real ), $journal, $left ) );
 	}
 
 	/**
