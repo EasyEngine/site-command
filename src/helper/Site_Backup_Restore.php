@@ -2192,7 +2192,8 @@ DEALLOCATE PREPARE ee_stmt;
 			$result  = null;
 			$saved  = $txn['stage'] . '/db-before.sql';
 			$view   = $scratch . '/db-before.sql';
-			if ( ! file_exists( $saved ) && file_exists( $view ) ) {
+			// Older versions left the dump only in the scratch dir, where the site can put a link instead.
+			if ( ! $this->path_exists( $saved ) && is_file( $view ) && ! is_link( $view ) ) {
 				$this->rename_quietly( $view, $saved );
 			}
 			if ( $this->path_exists( $view ) ) {
@@ -2200,7 +2201,8 @@ DEALLOCATE PREPARE ee_stmt;
 			}
 			// Read-only for the container; a kill during the import still leaves the copy in the stage. The mode is set
 			// on the stage's own file (same inode), never through the path the site user can replace.
-			if ( file_exists( $saved ) && chmod( $saved, 0644 ) && ( @link( $saved, $view ) || $this->copy_to_new_file( $saved, $view ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
+			$dump_ok = is_file( $saved ) && ! is_link( $saved ) && chmod( $saved, 0644 );
+			if ( $dump_ok && ( @link( $saved, $view ) || $this->copy_to_new_file( $saved, $view ) ) ) { // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- falls back to a copy.
 				// Checked again here: no EE::error() may run in a shutdown handler.
 				if ( ! preg_match( self::SHELL_SAFE_DB_NAME, (string) $this->site_data['db_name'] ) ) {
 					throw new \RuntimeException( 'The database name is not supported for restore.' );
@@ -2346,8 +2348,18 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function read_restore_journal( $file ) {
 		$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
+		$shape_ok = is_array( $journal ) && is_string( $journal['stage'] ?? null ) && is_array( $journal['pairs'] ?? null );
+		if ( ! $shape_ok || ! is_string( $journal['db'] ?? null ) ) {
+			return null;
+		}
+		foreach ( $journal['pairs'] as $pair ) {
+			$paths_ok = is_array( $pair ) && is_string( $pair['live'] ?? null ) && is_string( $pair['old'] ?? null ) && is_string( $pair['state'] ?? null );
+			if ( ! $paths_ok || ! ( null === $pair['new'] || is_string( $pair['new'] ) ) ) {
+				return null;
+			}
+		}
 
-		return is_array( $journal ) && isset( $journal['stage'], $journal['pairs'], $journal['db'] ) ? $journal : null;
+		return $journal;
 	}
 
 	/**
@@ -2366,10 +2378,19 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( $message, $journal['stage'], $journal_file ) );
 		}
 
-		// An unreadable journal counts as none, so the previous files in old/ are kept.
-		$trusted = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
-		if ( null === $journal && empty( $trusted ) && ! empty( $this->list_dir( $stage . '/old' ) ) ) {
-			EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
+		// An unreadable journal counts as none, so what a rollback would need (previous files, database, config) is kept.
+		$trusted  = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
+		$previous = array_filter(
+			[
+				'old/'           => ! empty( $this->list_dir( $stage . '/old' ) ),
+				'db-before.sql'  => $this->path_exists( $stage . '/db-before.sql' ),
+				'config-before/' => $this->path_exists( $stage . '/config-before' ),
+			]
+		);
+		if ( null === $journal && empty( $trusted ) && ! empty( $previous ) ) {
+			$message = 'An earlier restore left the previous site files, database or config (%1$s) in %2$s without a journal.'
+				. ' Check them, put back what is missing, remove %2$s and run the restore again.';
+			EE::error( sprintf( $message, implode( ', ', array_keys( $previous ) ), $stage ) );
 		}
 
 		if ( null !== $journal ) {
