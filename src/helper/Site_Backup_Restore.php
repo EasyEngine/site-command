@@ -2548,14 +2548,46 @@ DEALLOCATE PREPARE ee_stmt;
 		return false;
 	}
 
+	/**
+	 * Create the site's public dir (0755) inside app/, never through a symlink the site put on the way.
+	 */
+	private function prepare_public_dir() {
+		$public = $this->site_data['site_fs_path'] . '/app/' . str_replace( '/var/www/', '', $this->site_data['site_container_fs_path'] );
+		// Run inside the dir itself: '.' can't be a symlink swapped in.
+		$made = $this->in_live_dir(
+			$public . '/.',
+			function ( $here ) {
+				return chmod( $here, 0755 );
+			},
+			true
+		);
+		if ( null === $made ) {
+			EE::error( sprintf( '%s is not a directory inside the site (a symlink to another directory?). The site was not changed.', $public ) );
+		}
+	}
+
 	private function ensure_wp_cli_yml() {
 		$container_fs_path = rtrim( str_replace( '/var/www/', '', $this->site_data['site_container_fs_path'] ), '/' );
 		$wp_cli_yml_path   = ltrim( str_replace( 'htdocs', '', $container_fs_path ), '/' );
 
-		$file = $this->site_data['site_fs_path'] . '/app/htdocs/wp-cli.yml';
-		// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
-		if ( ! empty( $wp_cli_yml_path ) && ! ( is_file( $file ) && preg_match( '/^path:/m', (string) file_get_contents( $file ) ) ) ) {
-			$this->fs->dumpFile( $file, "path: $wp_cli_yml_path/" );
+		if ( empty( $wp_cli_yml_path ) ) {
+			return;
+		}
+		$file    = $this->site_data['site_fs_path'] . '/app/htdocs/wp-cli.yml';
+		$written = $this->in_live_dir(
+			$file,
+			function ( $name ) use ( $wp_cli_yml_path ) {
+				// A file that sets the path (e.g. restored from the backup, maybe with more settings) is kept.
+				if ( ! ( is_file( $name ) && ! is_link( $name ) && preg_match( '/^path:/m', (string) file_get_contents( $name ) ) ) ) {
+					$this->fs->dumpFile( $name, "path: $wp_cli_yml_path/" );
+				}
+
+				return true;
+			},
+			true
+		);
+		if ( null === $written ) {
+			$this->fail( sprintf( '%s is not a directory inside the site (a symlink to another directory?), so the restore stopped.', dirname( $file ) ) );
 		}
 	}
 
@@ -3267,12 +3299,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 
-		$container_fs_path = $this->site_data['site_container_fs_path'];
-		$container_fs_path = str_replace( '/var/www/', '', $container_fs_path );
-		$site_dir          = $this->site_data['site_fs_path'] . '/app/' . $container_fs_path;
-
-		$this->fs->mkdir( $site_dir );
-		$this->fs->chmod( $site_dir, 0755 );
+		$this->prepare_public_dir();
 
 		if ( 'wp' === $this->site_data['site_type'] ) {
 			$this->ensure_wp_cli_yml();
