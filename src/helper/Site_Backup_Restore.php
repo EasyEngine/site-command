@@ -1673,8 +1673,8 @@ DEALLOCATE PREPARE ee_stmt;
 	 */
 	private function read_unfinished_restore_journal() {
 		foreach ( $this->get_trusted_restore_journal_files() as $file ) {
-			$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
-			if ( ! is_array( $journal ) || ! isset( $journal['stage'], $journal['pairs'], $journal['db'] ) ) {
+			$journal = $this->read_restore_journal( $file );
+			if ( null === $journal ) {
 				continue;
 			}
 			// The first readable one decides: EE_BACKUP_DIR's is written first, so it is never behind the stage copy.
@@ -2324,6 +2324,17 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
+	 * @param string $file Journal file.
+	 *
+	 * @return array|null The journal, or null when it is missing or not one a rollback can use.
+	 */
+	private function read_restore_journal( $file ) {
+		$journal = is_file( $file ) ? json_decode( (string) file_get_contents( $file ), true ) : null;
+
+		return is_array( $journal ) && isset( $journal['stage'], $journal['pairs'], $journal['db'] ) ? $journal : null;
+	}
+
+	/**
 	 * Roll back a restore that was killed before it finished (its journal is left in EE_BACKUP_DIR).
 	 */
 	private function recover_interrupted_restore() {
@@ -2331,7 +2342,8 @@ DEALLOCATE PREPARE ee_stmt;
 		$journal      = $this->read_unfinished_restore_journal();
 		$stage        = $this->get_restore_stage_dir();
 
-		$trusted = array_filter( $this->get_trusted_restore_journal_files(), 'is_file' );
+		// An unreadable journal counts as none, so the previous files in old/ are kept.
+		$trusted = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
 		if ( null === $journal && empty( $trusted ) ) {
 			if ( ! empty( $this->list_dir( $stage . '/old' ) ) ) {
 				EE::error( sprintf( 'An earlier restore left the previous site files in %s/old without a journal. Check them, put back what is missing, remove %s and run the restore again.', $stage, $stage ) );
