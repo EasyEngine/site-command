@@ -1564,6 +1564,7 @@ DEALLOCATE PREPARE ee_stmt;
 	/**
 	 * Private staging dir on the filesystem of app/: on Linux the htdocs volume's own dir (root only, not in any
 	 * container), on macOS the site dir. Falls back to app/ itself when that isn't possible.
+	 * A bind mount at app/ shares the device but not the mount: rename() then copies and follows the site's links.
 	 *
 	 * @return string
 	 */
@@ -1576,7 +1577,7 @@ DEALLOCATE PREPARE ee_stmt;
 			// Both exist: realpath() resolved them.
 			$parent_stat = stat( $parent );
 			$app_stat    = stat( $app_real );
-			if ( $parent_stat['dev'] === $app_stat['dev'] && is_writable( $parent ) ) {
+			if ( $parent_stat['dev'] === $app_stat['dev'] && is_writable( $parent ) && ! in_array( $app_real, $this->get_mount_points(), true ) ) {
 				return $parent . '/' . self::RESTORE_STAGE_DIR;
 			}
 		}
@@ -1585,14 +1586,17 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * The fallback stage inside app/: the site's containers can write there, so nothing in it is trusted.
+	 * A stage inside app/ (the fallback): the site's containers can write there, so nothing in it is trusted.
 	 *
-	 * @param string $stage Stage dir.
+	 * @param string $stage Stage dir, as get_restore_stage_dir() returns it or as an older journal recorded it.
 	 *
 	 * @return bool
 	 */
 	private function is_stage_in_site( $stage ) {
-		return 0 === strpos( $stage, $this->get_restore_scratch_dir() . '/' );
+		$app  = $this->get_site_app_dir();
+		$real = realpath( $app );
+
+		return 0 === strpos( $stage, $app . '/' ) || ( false !== $real && 0 === strpos( $stage, $real . '/' ) );
 	}
 
 	/**
@@ -1610,9 +1614,24 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return string[] Mount points strictly below $dir (Linux; none elsewhere).
 	 */
 	private function get_mount_points_under( $dir ) {
-		$real   = realpath( $dir );
+		$real = realpath( $dir );
+
+		return false === $real ? [] : array_values(
+			array_filter(
+				$this->get_mount_points(),
+				function ( $point ) use ( $real ) {
+					return 0 === strpos( $point, $real . '/' );
+				}
+			)
+		);
+	}
+
+	/**
+	 * @return string[] Every mount point (Linux; none elsewhere).
+	 */
+	private function get_mount_points() {
 		$mounts = [];
-		$info   = ( false !== $real && is_readable( '/proc/self/mountinfo' ) ) ? file( '/proc/self/mountinfo', FILE_IGNORE_NEW_LINES ) : [];
+		$info   = is_readable( '/proc/self/mountinfo' ) ? file( '/proc/self/mountinfo', FILE_IGNORE_NEW_LINES ) : [];
 
 		foreach ( $info as $line ) {
 			$fields = explode( ' ', $line );
@@ -1627,9 +1646,7 @@ DEALLOCATE PREPARE ee_stmt;
 				},
 				$fields[4]
 			);
-			if ( 0 === strpos( $point, $real . '/' ) ) {
-				$mounts[] = $point;
-			}
+			$mounts[] = $point;
 		}
 
 		return $mounts;
@@ -2342,6 +2359,13 @@ DEALLOCATE PREPARE ee_stmt;
 		$journal      = $this->read_unfinished_restore_journal();
 		$stage        = $this->get_restore_stage_dir();
 
+		// Written when the stage was inside app/ (an older version, or before the disk moved): never rolled back from there.
+		if ( null !== $journal && $this->is_stage_in_site( $journal['stage'] ) ) {
+			$message = 'An earlier restore of this site did not finish, and its files are in %s, inside the site, where its own code can'
+				. ' change them, so EE does not roll it back. Check the site against %s and that directory, remove both and run the restore again.';
+			EE::error( sprintf( $message, $journal['stage'], $journal_file ) );
+		}
+
 		// An unreadable journal counts as none, so the previous files in old/ are kept.
 		$trusted = array_filter( array_map( [ $this, 'read_restore_journal' ], $this->get_trusted_restore_journal_files() ) );
 		if ( null === $journal && empty( $trusted ) && ! empty( $this->list_dir( $stage . '/old' ) ) ) {
@@ -2377,13 +2401,13 @@ DEALLOCATE PREPARE ee_stmt;
 			EE::error( sprintf( '%s is missing, so there is nothing to restore into. The site was not changed.', $app ) );
 		}
 		$journal = $this->get_restore_journal_file();
-		$message = '%1$s is not on the same writable filesystem as %2$s, so a restore would stage the site\'s files inside the site,'
-			. ' where its own code can change them before EE uses them as root. Put both on one filesystem (for example, mount the disk'
-			. ' at %2$s instead of at app/), or restore the site by hand. The site was not changed.';
+		$message = '%1$s (%2$s) is a mount point of its own, or its parent directory is not writable, so a restore would stage the'
+			. ' site\'s files inside the site, where its own code can change them before EE uses them as root. Mount the disk one level'
+			. ' up, on the directory that holds app/, or restore the site by hand. The site was not changed.';
 		if ( $this->path_exists( $journal ) || $this->path_exists( $stage ) ) {
 			$message .= ' An earlier restore left %3$s and %4$s: check the site against them before you remove them.';
 		}
-		EE::error( sprintf( $message, $app, dirname( $app_real ), $journal, $stage ) );
+		EE::error( sprintf( $message, $app, $app_real, $journal, $stage ) );
 	}
 
 	/**
@@ -2393,7 +2417,10 @@ DEALLOCATE PREPARE ee_stmt;
 		if ( null !== $this->read_unfinished_restore_journal() ) {
 			$this->capture_error( 'An interrupted restore left the site in an inconsistent state', self::ERROR_TYPE_VALIDATION, 1004 );
 			$this->release_site_lock();
-			EE::error( sprintf( 'An earlier restore of %1$s did not finish, so the site may be half restored. Run `ee site restore %1$s` (optionally with --id=<backup-id>): it rolls the earlier restore back first and then restores that backup (by default this host\'s newest). Then back up again.', $this->site_data['site_url'] ) );
+			$message = 'An earlier restore of %1$s did not finish, so the site may be half restored. Run `ee site restore %1$s` (optionally'
+				. ' with --id=<backup-id>): it rolls the earlier restore back first and then restores that backup (by default this host\'s'
+				. ' newest); if it refuses, follow its message. Then back up again.';
+			EE::error( sprintf( $message, $this->site_data['site_url'] ) );
 		}
 	}
 
