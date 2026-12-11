@@ -303,12 +303,14 @@ Feature: Backup and restore
     When I run 'bin/ee site backup bh-site-command-206.test'
     Then the command should succeed
     When I run 'rm {SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link'
+    And I run 'echo "# bh-after-backup" >> {SITES_DIR}/bh-site-command-206.test/config/nginx/conf.d/main.conf'
     And I run 'bin/ee site restore bh-site-command-206.test'
     Then the command should succeed
     And STDERR should contain "Not restoring 1 symlink(s) the backup holds in config/nginx: bh-link."
     And the symlink "{SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link" should not exist
     And the file "{SITES_DIR}/bh-site-command-206.test/config/nginx/bh-link" should not exist
     And the file "{SITES_DIR}/bh-site-command-206.test/config/nginx/conf.d/main.conf" should contain "server_name bh-site-command-206.test;"
+    And the file "{SITES_DIR}/bh-site-command-206.test/config/nginx/conf.d/main.conf" should not contain "bh-after-backup"
 
   # The official rclone install must leave the host's rclone working when the release download fails.
   # features/rclone-install.sh moves the runner's rclone aside (CI only); the @rclone-install hook puts it back.
