@@ -4554,7 +4554,12 @@ class Site_PHP_Compat {
 		$this->lock        = null;
 		if ( $checked && null !== $this->temp_parent() ) {
 			$request = "$parent/.cancel/{$this->site}";
-			$files   = [ $request, "$request.taken", "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
+			$files   = [ "$parent/.cancel-lock/{$this->site}", "$parent/.estimate-lock/{$this->site}" ];
+			// A run that outlived the wait (suspended, or in a step that doesn't watch for a cancel) stops at its next look at the request instead of scanning a deleted site.
+			// Its answer file stays too, for a --cancel waiting on that answer.
+			if ( $locked ) {
+				array_push( $files, $request, "$request.taken" );
+			}
 			// Names site-command v3.11.0 used.
 			array_push( $files, "$parent/.cancel-{$this->site}", "$parent/.cancel-{$this->site}.lock", "$parent/.estimate-{$this->site}.lock" );
 			self::with_request_lock(

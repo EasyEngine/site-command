@@ -489,29 +489,42 @@ class FeatureContext implements Context
 	public function cleanupScenario(AfterScenarioScope $scope)
 	{
 		// A failed --output check could have replaced /dev/null with a file; never leave the runner without it.
+		// A failed repair is thrown only after the rest of the cleanup, so /etc/hosts and the background command don't outlive the scenario.
+		$repair_error = null;
 		clearstatcache( true, '/dev/null' );
-		self::repairDevNull( @stat( '/dev/null' ) );
-		$this->commands = [];
-		chdir($this->ee_path);
-
-		foreach ( $this->added_hosts as $host ) {
-			$this->remove_hosts_entry( $host );
+		try {
+			self::repairDevNull( @stat( '/dev/null' ) );
+		} catch ( Exception $e ) {
+			$repair_error = $e;
 		}
-		$this->added_hosts = [];
+		try {
+			$this->commands = [];
+			chdir($this->ee_path);
 
-		// Before {TMP} goes: the background command writes its output there.
-		$this->stop_background();
-		if ( $this->compat_used ) {
-			self::purge_compat_leftovers();
-		}
+			foreach ( $this->added_hosts as $host ) {
+				$this->remove_hosts_entry( $host );
+			}
+			$this->added_hosts = [];
 
-		if ( $this->tmp_dir && 0 === strpos( $this->tmp_dir, '/var/tmp/' . self::SITE_PREFIX ) ) {
-			EE::launch( 'rm -rf ' . escapeshellarg( $this->tmp_dir ), false, true );
-		}
+			// Before {TMP} goes: the background command writes its output there.
+			$this->stop_background();
+			if ( $this->compat_used ) {
+				self::purge_compat_leftovers();
+			}
 
-		// Leftovers of failed backups/restores of our own sites would make the next one fail.
-		foreach ( glob( EE_ROOT_DIR . '/.backup/' . self::SITE_PREFIX . '*' ) ?: [] as $path ) {
-			EE::launch( 'rm -rf ' . escapeshellarg( $path ), false, true );
+			if ( $this->tmp_dir && 0 === strpos( $this->tmp_dir, '/var/tmp/' . self::SITE_PREFIX ) ) {
+				EE::launch( 'rm -rf ' . escapeshellarg( $this->tmp_dir ), false, true );
+			}
+
+			// Leftovers of failed backups/restores of our own sites would make the next one fail.
+			foreach ( glob( EE_ROOT_DIR . '/.backup/' . self::SITE_PREFIX . '*' ) ?: [] as $path ) {
+				EE::launch( 'rm -rf ' . escapeshellarg( $path ), false, true );
+			}
+		} finally {
+			// Also over a later cleanup error, which a failed repair likely caused.
+			if ( null !== $repair_error ) {
+				throw $repair_error;
+			}
 		}
 	}
 
