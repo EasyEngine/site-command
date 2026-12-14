@@ -363,11 +363,11 @@ class UpdatePhpConfig extends Base {
 		$old_img_backup = EE_BACKUP_DIR . '/img-version-old.json';
 		$updated_images = [];
 		if ( $this->fs->exists( $old_img_backup ) ) {
-			$old_img_versions = json_decode( $old_img_backup, true );
-			$json_error       = json_last_error();
-			if ( JSON_ERROR_NONE === $json_error ) {
+			$old_img_versions = json_decode( file_get_contents( $old_img_backup ), true );
+			if ( is_array( $old_img_versions ) ) {
 				foreach ( $img_versions as $img => $version ) {
-					if ( $old_img_versions[ $img ] !== $version ) {
+					// up() saved tags only for the images that ran or had an options row.
+					if ( isset( $old_img_versions[ $img ] ) && $old_img_versions[ $img ] !== $version ) {
 						$updated_images[] = $img;
 					}
 				}
