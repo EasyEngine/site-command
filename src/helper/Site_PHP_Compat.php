@@ -3165,7 +3165,8 @@ class Site_PHP_Compat {
 			'signal'    => null,
 			'cancelled' => false,
 		];
-		$process = new Process( $argv );
+		// Not the caller's cwd, which can be gone: delete removes the site root that docker-compose down chdir()ed into.
+		$process = new Process( $argv, '/' );
 		$process->setTimeout( $timeout );
 		// Process keeps its own copy of all output unless disabled; the callback keeps a capped one.
 		$process->disableOutput();
