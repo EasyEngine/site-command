@@ -3772,7 +3772,7 @@ DEALLOCATE PREPARE ee_stmt;
 		}
 
 		// Not `copyto`: for a single new file rclone sends S3 CreateBucket first, which bucket-scoped keys are denied.
-		$command = sprintf( 'rclone copy --include /metadata.json %s %s', escapeshellarg( $path ), escapeshellarg( $this->get_remote_path() ) );
+		$command = sprintf( 'rclone copy %s --include /metadata.json %s', self::RCLONE_HTTP1, $paths );
 		$output  = EE::launch( $command );
 		if ( $output->return_code ) {
 			// All data arrived and only metadata.json failed: keep the uploaded files, never delete them here.
