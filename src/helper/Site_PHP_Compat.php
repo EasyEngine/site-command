@@ -45,6 +45,8 @@ class Site_PHP_Compat {
 	const MEMORY_FLOOR = 1073741824;
 	// Under EE_ROOT_DIR/tmp/, root-only, so no other user or host uid 33 can reach a scan's /out.
 	const TEMP_DIR      = 'php-compat';
+	// Reports a site keeps from table-format checks without --output.
+	const KEPT_REPORTS  = 5;
 	const SCAN_STATUSES = [ 'ok', 'no_code_found', 'tool_error' ];
 	const SUMMARY_INTS  = [ 'errors', 'warnings', 'files_checked', 'files_not_checked', 'php_bytes', 'components_checked', 'components_with_errors', 'duration_s' ];
 	const ESTIMATE_INTS = [ 'php_files', 'php_bytes', 'components', 'estimated_seconds', 'estimated_seconds_low', 'estimated_seconds_high' ];
@@ -569,18 +571,26 @@ class Site_PHP_Compat {
 
 		$full    = $this->summary( $this->scoped( $doc, $report ) );
 		$summary = self::capped( $full );
-		if ( null !== $output ) {
+		// The table format keeps the report without --output too; the JSON format's output stays as it is.
+		$keep = null === $output && $this->announce;
+		if ( null !== $output || $keep ) {
+			// Encoding takes about twice the report's size again: a report that is only kept is skipped when that doesn't fit.
+			$read = "$out/report.json";
+			$fits = ! $keep || $this->make_room( 2 * ( is_file( $read ) ? filesize( $read ) : 0 ) );
 			// The report says what stdout says (gated verdict, scoped fields), with the full not_checked list and the components.
-			$raw = self::encode( $full + [ 'components' => $report['components'] ] );
-			// A value json_encode() refuses (INF in a key EE doesn't know): no report rather than an empty one.
-			if ( ! is_string( $raw ) || '' === $raw ) {
+			$raw = $fits ? self::encode( $full + [ 'components' => $report['components'] ] ) : false;
+			if ( $keep ) {
+				$output = $this->keep_report( $raw );
+			} elseif ( ! is_string( $raw ) || '' === $raw ) {
+				// A value json_encode() refuses (INF in a key EE doesn't know): no report rather than an empty one.
 				return $this->doc( 'tool_error', 'could not encode the report' );
-			}
-			if ( ! $this->write_report( $output, $raw ) ) {
+			} elseif ( ! $this->write_report( $output, $raw ) ) {
 				return $this->doc( 'tool_error', "could not write the report to $output" );
 			}
-			$summary['report']       = $output;
-			$summary['report_bytes'] = strlen( $raw );
+			if ( null !== $output ) {
+				$summary['report']       = $output;
+				$summary['report_bytes'] = strlen( $raw );
+			}
 		}
 
 		return [
@@ -3538,6 +3548,44 @@ class Site_PHP_Compat {
 	}
 
 	/**
+	 * Save a table-format check's report in reports_dir(), keeping the newest KEPT_REPORTS. Failing only warns: the verdict stands.
+	 *
+	 * @param string|false $raw Encoded report.
+	 *
+	 * @return string|null The report's path.
+	 */
+	protected function keep_report( $raw ) {
+		// A check that outlived its site's delete would bring back the directory the delete removed.
+		if ( ! Site::find( $this->site ) ) {
+			return null;
+		}
+		$dir              = $this->reports_dir();
+		$path             = "$dir/" . gmdate( 'Ymd-His' ) . "-php{$this->target}.json";
+		$this->output_dir = $dir;
+		$usable           = is_string( $raw ) && '' !== $raw && $this->own_dir( dirname( $dir ) ) && $this->own_dir( $dir );
+		if ( ! $usable || ! $this->write_report( $path, $raw ) ) {
+			EE::warning( "Could not save the full report in $dir." );
+
+			return null;
+		}
+		// Only names keep_report() makes, which sort oldest first; the one just written always stays, whatever the clock did.
+		$reports = array_diff( preg_grep( '#/\d{8}-\d{6}-php\d+\.\d+\.json$#', glob( "$dir/*.json" ) ?: [] ), [ $path ] );
+		sort( $reports );
+		foreach ( array_slice( $reports, 0, max( 0, count( $reports ) - self::KEPT_REPORTS + 1 ) ) as $old ) {
+			@unlink( $old ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- the next check retries.
+		}
+
+		return $path;
+	}
+
+	/**
+	 * @return string Where table-format checks keep the site's reports, root-only like EE's other logs.
+	 */
+	protected function reports_dir() {
+		return EE_ROOT_DIR . '/logs/' . self::TEMP_DIR . '/' . $this->site;
+	}
+
+	/**
 	 * @param string $path --output.
 	 *
 	 * @return bool Whether the report may replace what is there: nothing, a regular file, or a link to one or to nothing.
@@ -4570,6 +4618,10 @@ class Site_PHP_Compat {
 			if ( $locked && ! is_string( $stopped ) ) {
 				$this->remove_site_temp( $parent );
 			}
+		}
+		$reports = $this->reports_dir();
+		if ( '' !== $this->site && is_dir( $reports ) && ! is_link( $reports ) ) {
+			$this->remove_tree( $reports );
 		}
 
 		return null;
