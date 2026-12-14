@@ -3705,13 +3705,18 @@ DEALLOCATE PREPARE ee_stmt;
 	 * @return bool
 	 */
 	private function is_s3_remote() {
-		$rclone_path = get_config_value( 'rclone-path', 'easyengine:easyengine' );
-		$remote      = explode( ':', $rclone_path )[0];
+		return 's3' === $this->remote_option( 'type' );
+	}
 
-		$command = sprintf( "rclone config show %s | awk -F '=' '/^[[:space:]]*type[[:space:]]*=/ {gsub(/[[:space:]]/, \"\", \$2); print \$2; exit}'", escapeshellarg( $remote ) );
-		$type    = trim( EE::launch( $command )->stdout );
+	/**
+	 * Value of `$key` in the configured remote's rclone config, '' when it is not set there.
+	 */
+	private function remote_option( $key ) {
+		$remote  = explode( ':', get_config_value( 'rclone-path', 'easyengine:easyengine' ) )[0];
+		$awk     = sprintf( '/^[[:space:]]*%s[[:space:]]*=/ {gsub(/[[:space:]]/, "", $2); print $2; exit}', $key );
+		$command = sprintf( 'rclone config show %s | awk -F %s %s', escapeshellarg( $remote ), escapeshellarg( '=' ), escapeshellarg( $awk ) );
 
-		return ( 's3' === $type );
+		return trim( EE::launch( $command )->stdout );
 	}
 
 	private function rclone_upload( $path ) {
@@ -3724,6 +3729,10 @@ DEALLOCATE PREPARE ee_stmt;
 		$sizes = [];
 		foreach ( array_diff( $this->list_dir( $path ), [ 'metadata.json' ] ) as $name ) {
 			$sizes[] = (int) filesize( $path . '/' . $name );
+		}
+		// The remote's own upload_cutoff can send files smaller than one chunk up in parts, so every file counts as large.
+		if ( $is_s3 && '' !== $this->remote_option( 'upload_cutoff' ) ) {
+			$sizes = array_fill( 0, count( $sizes ), PHP_INT_MAX );
 		}
 
 		$res         = $this->compute_rclone_resources( $cpu_cores, $available_ram, $is_s3, $sizes );
