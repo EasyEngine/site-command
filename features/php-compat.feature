@@ -178,6 +178,44 @@ Feature: Check the PHP compatibility of a site's code
     And STDOUT should not contain "create_function"
     And the directory "{EE_ROOT_DIR}/tmp/php-compat/bh-site-command-181.test" should not exist
 
+  Scenario: A table check without --output keeps the full report for the site, and a JSON check keeps none
+    Given the compat-scanner image is available
+    And the site "bh-site-command-195.test" exists, created with "--type=php"
+    And I write "<?php\n$f = create_function( '', 'return 1;' );\n" to the file "{SITES_DIR}/bh-site-command-195.test/app/htdocs/legacy/legacy.php"
+    And I make everything under "{SITES_DIR}/bh-site-command-195.test/app/htdocs/legacy" readable by everyone
+    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4 --format=json'
+    Then the command should succeed
+    And STDOUT should not contain "report"
+    And the directory "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-195.test" should not exist
+    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4 --estimate'
+    Then the directory "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-195.test" should not exist
+    When I run 'bin/ee site php-compat bh-site-command-195.test --php=8.4'
+    Then the command should succeed
+    And STDOUT should match "#\nFull report: {EE_ROOT_DIR}/logs/php-compat/bh-site-command-195\.test/\d{8}-\d{6}-php8\.4\.json\n#"
+    When I run 'stat -c "%u %a %n" {EE_ROOT_DIR}/logs/php-compat {EE_ROOT_DIR}/logs/php-compat/bh-site-command-195.test {EE_ROOT_DIR}/logs/php-compat/bh-site-command-195.test/*.json'
+    Then STDOUT should match "#^0 700 [^\n]+/logs/php-compat\n0 700 [^\n]+/bh-site-command-195\.test\n0 600 [^\n]+-php8\.4\.json\n$#"
+    When I run 'grep -c create_functionDeprecatedRemoved {EE_ROOT_DIR}/logs/php-compat/bh-site-command-195.test/*.json'
+    Then STDOUT should be exactly:
+      """
+      1
+      """
+
+  Scenario: A site keeps its five newest reports, and deleting the site removes them
+    Given the compat-scanner image is available
+    And the site "bh-site-command-204.test" exists, created with "--type=php"
+    And I write "" to the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260101-000000-php8.4.json"
+    And I write "" to the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260102-000000-php8.4.json"
+    And I write "" to the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260103-000000-php8.4.json"
+    And I write "" to the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260104-000000-php8.4.json"
+    And I write "" to the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260105-000000-php8.4.json"
+    When I run 'bin/ee site php-compat bh-site-command-204.test --php=8.4'
+    Then the command should succeed
+    And the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260101-000000-php8.4.json" should not exist
+    And the file "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test/20260102-000000-php8.4.json" should exist
+    When I run 'bin/ee site delete bh-site-command-204.test --yes'
+    Then the command should succeed
+    And the directory "{EE_ROOT_DIR}/logs/php-compat/bh-site-command-204.test" should not exist
+
   Scenario: ee.log holds no finding text after a check with findings
     Given the compat-scanner image is available
     And the site "bh-site-command-181.test" exists, created with "--type=php"

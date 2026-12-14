@@ -295,6 +295,7 @@ abstract class EE_Site_Command {
 		}
 
 		$this->delete_site( 5, $this->site_data['site_url'], $this->site_data['site_fs_path'], $db_data );
+		$this->php_compat_check->remove_reports();
 
 		\EE\Utils\delem_log( 'site delete end' );
 	}
@@ -3366,7 +3367,7 @@ abstract class EE_Site_Command {
 	 * ---
 	 *
 	 * [--output=<path>]
-	 * : Also write the full report, with every error and warning, as JSON to this absolute path: the JSON summary's fields (the same verdict) plus every component and its findings. A finding left out of the verdict stays in its component, marked `"ignored": true`, and its file is listed under `ignored`. The file is owned by root with mode 0600 and replaces an existing one. It is written only when the check finishes with a result (status ok); otherwise an existing file is left as it was. Its directory must exist and be writable, and can't be in /dev, /proc or /sys or be writable by everyone without the sticky bit (/tmp is fine). Not with --estimate.
+	 * : Also write the full report, with every error and warning, as JSON to this absolute path: the JSON summary's fields (the same verdict) plus every component and its findings. A finding left out of the verdict stays in its component, marked `"ignored": true`, and its file is listed under `ignored`. The file is owned by root with mode 0600 and replaces an existing one. It is written only when the check finishes with a result (status ok); otherwise an existing file is left as it was. Its directory must exist and be writable, and can't be in /dev, /proc or /sys or be writable by everyone without the sticky bit (/tmp is fine). Not with --estimate. Without it, the table format saves the same report, readable only by its owner, in EasyEngine's logs directory (/opt/easyengine/logs/php-compat/<site>/ on Linux) as <UTC date>-php<version>.json and prints its path; the newest 5 are kept, and `ee site delete` removes them. The json format saves none.
 	 *
 	 * [--timeout=<seconds>]
 	 * : Time limit for the scan itself, in seconds. A scan that hits it reports tool_error and no verdict. Pulling the scanner image on first use and the estimate the table format runs first aren't counted. Default: 14400 (4 hours). Not with --estimate.
