@@ -295,6 +295,7 @@ abstract class EE_Site_Command {
 		}
 
 		$this->delete_site( 5, $this->site_data['site_url'], $this->site_data['site_fs_path'], $db_data );
+		$this->php_compat_check->remove_reports();
 
 		\EE\Utils\delem_log( 'site delete end' );
 	}

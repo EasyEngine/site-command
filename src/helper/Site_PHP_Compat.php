@@ -3568,6 +3568,13 @@ class Site_PHP_Compat {
 
 			return null;
 		}
+		// A delete that went on without this check removes the reports only after the record, which may be gone by now.
+		if ( ! Site::find( $this->site ) ) {
+			@unlink( $path ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- the delete may have removed it already.
+			@rmdir( $dir ); // phpcs:ignore Generic.PHP.NoSilencedErrors.Discouraged -- only when empty.
+
+			return null;
+		}
 		// Only names keep_report() makes, which sort oldest first; the one just written always stays, whatever the clock did.
 		$reports = array_diff( preg_grep( '#/\d{8}-\d{6}-php\d+\.\d+\.json$#', glob( "$dir/*.json" ) ?: [] ), [ $path ] );
 		sort( $reports );
@@ -3576,6 +3583,16 @@ class Site_PHP_Compat {
 		}
 
 		return $path;
+	}
+
+	/**
+	 * For `ee site delete`, once the site record is gone: a check that outlived the delete's wait can keep a report until then.
+	 */
+	public function remove_reports() {
+		$reports = $this->reports_dir();
+		if ( '' !== $this->site && is_dir( $reports ) && ! is_link( $reports ) && ! $this->remove_tree( $reports ) ) {
+			EE::warning( "Could not remove the php-compat reports of {$this->site}; remove $reports by hand." );
+		}
 	}
 
 	/**
@@ -4618,10 +4635,6 @@ class Site_PHP_Compat {
 			if ( $locked && ! is_string( $stopped ) ) {
 				$this->remove_site_temp( $parent );
 			}
-		}
-		$reports = $this->reports_dir();
-		if ( '' !== $this->site && is_dir( $reports ) && ! is_link( $reports ) ) {
-			$this->remove_tree( $reports );
 		}
 
 		return null;
