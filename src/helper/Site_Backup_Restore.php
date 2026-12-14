@@ -26,6 +26,9 @@ class Site_Backup_Restore {
 	// Oldest rclone EE runs: 1.64.0 added --multi-thread-chunk-size, and 1.64.1 fixed its new multi-thread and S3 code.
 	// Every rclone flag EE passes is at least that old (--s3-disable-http2 is from 1.54), so none needs its own version check.
 	const RCLONE_MIN_VERSION = '1.64.1';
+	// Over HTTP/2 every S3 part or range shares one connection, which caps a high-latency transfer near 1 MB/s. Passed for
+	// every remote: other backends ignore it, and S3 behind crypt or alias, or defined in the environment, still gets it.
+	const RCLONE_HTTP1       = '--s3-disable-http2';
 	const RCLONE_INSTALLER   = 'https://rclone.org/install.sh';
 	const RCLONE_INSTALL_CMD = 'curl -fsSL https://rclone.org/install.sh | sudo bash';
 	// install.sh writes /usr/bin/rclone on Linux, the same file a distro package owns.
@@ -3676,7 +3679,8 @@ DEALLOCATE PREPARE ee_stmt;
 			(int) ( $transfers * ( $buffer_mb + $mt_streams * $per_stream_mem ) )
 		) );
 
-		$command = sprintf( "rclone copy -P --transfers %d --buffer-size %s %s %s %s", $transfers, $buffer_size, $mt_flags, escapeshellarg( $this->get_remote_path( false ) ), escapeshellarg( $path ) );
+		$paths   = escapeshellarg( $this->get_remote_path( false ) ) . ' ' . escapeshellarg( $path );
+		$command = sprintf( 'rclone copy -P %s --transfers %d --buffer-size %s %s %s', self::RCLONE_HTTP1, $transfers, $buffer_size, $mt_flags, $paths );
 		$output  = EE::launch( $command );
 
 		if ( $output->return_code ) {
@@ -3728,8 +3732,7 @@ DEALLOCATE PREPARE ee_stmt;
 
 		$s3_flag = '';
 		if ( $is_s3 ) {
-			// Over HTTP/2 every part shares one connection, which caps a high-latency upload near 1 MB/s.
-			$s3_flag = sprintf( ' --s3-chunk-size=%dM --s3-upload-concurrency %d --s3-disable-http2', $res['s3_chunk_size'], $res['s3_concurrency'] );
+			$s3_flag = sprintf( ' --s3-chunk-size=%dM --s3-upload-concurrency %d', $res['s3_chunk_size'], $res['s3_concurrency'] );
 		}
 
 		EE::debug( sprintf(
@@ -3745,7 +3748,9 @@ DEALLOCATE PREPARE ee_stmt;
 
 		// metadata.json goes last: a backup dir without it is an interrupted upload, which listing, restore and retention
 		// skip (BKP-20).
-		$command = sprintf( "rclone copy -P %s --transfers %d --checkers %d --buffer-size %s --exclude /metadata.json %s %s", $s3_flag, $transfers, $transfers, $buffer_size, escapeshellarg( $path ), escapeshellarg( $this->get_remote_path() ) );
+		$flags   = sprintf( '%s%s --transfers %d --checkers %d --buffer-size %s', self::RCLONE_HTTP1, $s3_flag, $transfers, $transfers, $buffer_size );
+		$paths   = escapeshellarg( $path ) . ' ' . escapeshellarg( $this->get_remote_path() );
+		$command = sprintf( 'rclone copy -P %s --exclude /metadata.json %s', $flags, $paths );
 		$output  = EE::launch( $command );
 		if ( $output->return_code ) {
 			$this->capture_error(
