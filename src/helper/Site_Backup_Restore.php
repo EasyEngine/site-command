@@ -24,6 +24,7 @@ class Site_Backup_Restore {
 	const ERROR_TYPE_UNKNOWN = 'unknown_error';             // Unexpected
 
 	// Oldest rclone EE runs: 1.64.0 added --multi-thread-chunk-size, and 1.64.1 fixed its new multi-thread and S3 code.
+	// Every rclone flag EE passes is at least that old (--s3-disable-http2 is from 1.54), so none needs its own version check.
 	const RCLONE_MIN_VERSION = '1.64.1';
 	const RCLONE_INSTALLER   = 'https://rclone.org/install.sh';
 	const RCLONE_INSTALL_CMD = 'curl -fsSL https://rclone.org/install.sh | sudo bash';
@@ -3716,13 +3717,19 @@ DEALLOCATE PREPARE ee_stmt;
 		// Detect S3 backends, which require additional multipart-upload tuning.
 		$is_s3 = $this->is_s3_remote();
 
-		$res         = $this->compute_rclone_resources( $cpu_cores, $available_ram, $is_s3 );
+		$sizes = [];
+		foreach ( array_diff( $this->list_dir( $path ), [ 'metadata.json' ] ) as $name ) {
+			$sizes[] = (int) filesize( $path . '/' . $name );
+		}
+
+		$res         = $this->compute_rclone_resources( $cpu_cores, $available_ram, $is_s3, $sizes );
 		$transfers   = $res['transfers'];
 		$buffer_size = $res['buffer_size'] . 'M';
 
 		$s3_flag = '';
 		if ( $is_s3 ) {
-			$s3_flag = sprintf( ' --s3-chunk-size=%dM --s3-upload-concurrency %d', $res['s3_chunk_size'], $res['s3_concurrency'] );
+			// Over HTTP/2 every part shares one connection, which caps a high-latency upload near 1 MB/s.
+			$s3_flag = sprintf( ' --s3-chunk-size=%dM --s3-upload-concurrency %d --s3-disable-http2', $res['s3_chunk_size'], $res['s3_concurrency'] );
 		}
 
 		EE::debug( sprintf(
@@ -3733,7 +3740,7 @@ DEALLOCATE PREPARE ee_stmt;
 			$is_s3 ? 'yes' : 'no',
 			$res['s3_chunk_size'],
 			$res['s3_concurrency'],
-			$transfers * ( $res['buffer_size'] + ( $res['s3_chunk_size'] * $res['s3_concurrency'] ) )
+			$transfers * $res['buffer_size'] + $res['multipart_transfers'] * $res['s3_chunk_size'] * $res['s3_concurrency']
 		) );
 
 		// metadata.json goes last: a backup dir without it is an interrupted upload, which listing, restore and retention
@@ -3785,36 +3792,18 @@ DEALLOCATE PREPARE ee_stmt;
 	}
 
 	/**
-	 * Compute memory-safe rclone transfer settings shared by upload and download.
+	 * Memory-safe rclone settings shared by upload and download: transfers * buffer_size plus, for S3 uploads,
+	 * multipart_transfers * s3_chunk_size * s3_upload_concurrency stays within `rclone-mem-fraction` (default 0.5) of the
+	 * available RAM, with the read-ahead buffer capped at `rclone-max-buffer-size` MB (default 256).
 	 *
-	 * rclone allocates one `--buffer-size` read-ahead buffer per concurrent
-	 * `--transfers`, and, for S3 uploads, an additional
-	 * `--s3-chunk-size * --s3-upload-concurrency` multipart buffer per transfer.
-	 * The upload in-memory footprint is therefore:
+	 * @param int        $cpu_cores     Number of CPU cores (nproc).
+	 * @param int        $available_ram Currently available memory in MB.
+	 * @param bool       $is_s3         Whether the remote is an S3 backend.
+	 * @param int[]|null $file_sizes    Sizes in bytes of the files an upload sends; null when unknown (every transfer may be large).
 	 *
-	 *     transfers * ( buffer_size + s3_chunk_size * s3_upload_concurrency )
-	 *
-	 * The previous implementation set `buffer_size = available_ram / transfers`,
-	 * which made the read-ahead buffers alone consume ~100% of available memory
-	 * (e.g. `--buffer-size 1328M --transfers 2` on a 4 GB host) and routinely
-	 * triggered the OOM killer during backups. This helper instead caps rclone's
-	 * total footprint at a fraction of currently-available memory, while still
-	 * scaling parallelism and buffer size up on larger hosts so spare RAM is used.
-	 *
-	 * The returned `budget` (and `max_buffer`) let callers that allocate further
-	 * buffer pools -- e.g. `rclone_download()` sizing `--multi-thread-streams` --
-	 * stay within the same single budget instead of recomputing their own.
-	 *
-	 * Tunable via global config: `rclone-mem-fraction` (default 0.5) and
-	 * `rclone-max-buffer-size` in MB (default 256).
-	 *
-	 * @param int  $cpu_cores     Number of CPU cores (nproc).
-	 * @param int  $available_ram Currently available memory in MB.
-	 * @param bool $is_s3         Whether the remote is an S3 backend.
-	 *
-	 * @return array{transfers:int,buffer_size:int,s3_concurrency:int,s3_chunk_size:int,budget:int,max_buffer:int}
+	 * @return array{transfers:int,buffer_size:int,s3_concurrency:int,s3_chunk_size:int,multipart_transfers:int,budget:int,max_buffer:int}
 	 */
-	private function compute_rclone_resources( $cpu_cores, $available_ram, $is_s3 ) {
+	private function compute_rclone_resources( $cpu_cores, $available_ram, $is_s3, $file_sizes = null ) {
 		$cpu_cores     = max( 1, intval( $cpu_cores ) );
 		$available_ram = max( 0, intval( $available_ram ) );
 
@@ -3834,33 +3823,51 @@ DEALLOCATE PREPARE ee_stmt;
 		$transfers      = max( 2, min( $cpu_cores, 8 ) );
 		$s3_concurrency = $is_s3 ? max( 2, min( $cpu_cores * 2, 32 ) ) : 0;
 
+		// A backup is one large site archive and a few small files: no memory is kept for transfers that never run, and
+		// only files larger than one chunk get multipart buffers, which leaves the budget to the big archive's parts.
+		$large_files = PHP_INT_MAX;
+		if ( null !== $file_sizes ) {
+			$transfers   = max( 1, min( $transfers, count( $file_sizes ) ) );
+			$chunk_bytes = $s3_chunk_size * 1024 * 1024;
+			$large_files = count(
+				array_filter(
+					$file_sizes,
+					function ( $size ) use ( $chunk_bytes ) {
+						return $size > $chunk_bytes;
+					}
+				)
+			);
+		}
+		$footprint = function ( $transfers, $s3_concurrency ) use ( $min_buffer, $s3_chunk_size, $large_files ) {
+			return $transfers * $min_buffer + min( $transfers, $large_files ) * $s3_chunk_size * $s3_concurrency;
+		};
+
 		// If the budget can't fit the desired parallelism even at the minimum
 		// buffer size, first shrink S3 multipart concurrency (the biggest memory
 		// lever at 64M/chunk), then the number of parallel transfers. Both may
 		// fall to 1 on extremely tight budgets so the helper honours its own cap
 		// whenever the budget allows it at all (the desired floor stays at 2).
-		while ( $is_s3 && $s3_concurrency > 1 &&
-			$transfers * ( $min_buffer + $s3_chunk_size * $s3_concurrency ) > $budget ) {
+		while ( $is_s3 && $s3_concurrency > 1 && $footprint( $transfers, $s3_concurrency ) > $budget ) {
 			$s3_concurrency = max( 1, intval( $s3_concurrency / 2 ) );
 		}
-		while ( $transfers > 1 &&
-			$transfers * ( $min_buffer + $s3_chunk_size * $s3_concurrency ) > $budget ) {
+		while ( $transfers > 1 && $footprint( $transfers, $s3_concurrency ) > $budget ) {
 			$transfers--;
 		}
 
 		// Spend whatever budget remains after reserving S3 multipart buffers on
 		// the read-ahead buffer, clamped to [$min_buffer, $max_buffer].
-		$per_transfer_budget = intval( floor( $budget / $transfers ) );
-		$buffer_size         = $per_transfer_budget - ( $s3_chunk_size * $s3_concurrency );
+		$multipart_transfers = min( $transfers, $large_files );
+		$buffer_size         = intval( floor( ( $budget - $multipart_transfers * $s3_chunk_size * $s3_concurrency ) / $transfers ) );
 		$buffer_size         = max( $min_buffer, min( $buffer_size, $max_buffer ) );
 
 		return [
-			'transfers'      => $transfers,
-			'buffer_size'    => $buffer_size,
-			's3_concurrency' => $s3_concurrency,
-			's3_chunk_size'  => $s3_chunk_size,
-			'budget'         => $budget,
-			'max_buffer'     => $max_buffer,
+			'transfers'           => $transfers,
+			'buffer_size'         => $buffer_size,
+			's3_concurrency'      => $s3_concurrency,
+			's3_chunk_size'       => $s3_chunk_size,
+			'multipart_transfers' => $multipart_transfers,
+			'budget'              => $budget,
+			'max_buffer'          => $max_buffer,
 		];
 	}
 
