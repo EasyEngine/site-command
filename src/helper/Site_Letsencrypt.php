@@ -6,6 +6,7 @@ use AcmePhp\Cli\Exception\AcmeCliException;
 use AcmePhp\Cli\Repository\Repository;
 use AcmePhp\Cli\Serializer\PemEncoder;
 use AcmePhp\Cli\Serializer\PemNormalizer;
+use AcmePhp\Cli\Serializer\ValueObjectNormalizer;
 use AcmePhp\Core\AcmeClient;
 use AcmePhp\Core\Challenge\ChainValidator;
 use AcmePhp\Core\Challenge\Dns\DnsValidator;
@@ -41,7 +42,6 @@ use League\Flysystem\Filesystem;
 use Symfony\Component\Console\Helper\Table;
 use Symfony\Component\Console\Output\ConsoleOutput;
 use Symfony\Component\Serializer\Encoder\JsonEncoder;
-use Symfony\Component\Serializer\Normalizer\GetSetMethodNormalizer;
 use Symfony\Component\Serializer\Serializer;
 use function EE\Site\Utils\reload_global_nginx_proxy;
 use function EE\Utils\get_config_value;
@@ -267,7 +267,7 @@ class Site_Letsencrypt {
 
 	private function setRepository( $enable_backup = false ) {
 		$this->serializer ?? $this->serializer = new Serializer(
-			[ new PemNormalizer(), new GetSetMethodNormalizer() ],
+			[ new PemNormalizer(), new ValueObjectNormalizer() ],
 			[ new PemEncoder(), new JsonEncoder() ]
 		);
 		$this->master ?? $this->master = new Filesystem( new Local( $this->conf_dir ) );

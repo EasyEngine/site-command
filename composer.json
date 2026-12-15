@@ -55,7 +55,7 @@
         "ext-openssl": "*",
         "guzzlehttp/guzzle": "^7.4",
         "league/flysystem": "1.1.4",
-        "symfony/serializer": "3.4.20",
+        "symfony/serializer": "5.4.*",
         "webmozart/assert": "1.10.0",
         "cloudflare/sdk": "^1.3"
     }
