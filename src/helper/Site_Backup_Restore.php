@@ -848,42 +848,54 @@ DEALLOCATE PREPARE ee_stmt;
 	private function backup_nginx_conf( $backup_dir ) {
 		EE::log( 'Backing up nginx configuration.' );
 
-		$conf_dir       = EE_ROOT_DIR . '/sites/' . $this->site_data['site_url'] . '/config';
-		$backup_file    = $backup_dir . '/conf.zip';
-		$backup_command = sprintf( 'cd %s && 7z a -mx=1 %s nginx', $conf_dir, $backup_file );
-
-		$result = EE::launch( $backup_command );
-
-		// 7z exit codes: 0=success, 1=warning (non-fatal), 2+=fatal error
-		if ( $result->return_code >= 2 || ! $this->fs->exists( $backup_file ) ) {
-			$this->capture_error(
-				'Failed to create nginx configuration backup archive',
-				self::ERROR_TYPE_FILESYSTEM,
-				3002
-			);
-			EE::error( 'Failed to create nginx configuration backup archive. Please check disk space and file permissions.' );
-		}
-
-		$this->verify_archive_integrity( $backup_file );
+		$this->archive_conf_dir( $backup_dir, 'nginx', 'a', 'nginx' );
 	}
 
 	private function backup_php_conf( $backup_dir ) {
 		EE::log( 'Backing up php configuration.' );
 
-		$conf_dir       = EE_ROOT_DIR . '/sites/' . $this->site_data['site_url'] . '/config';
-		$backup_file    = $backup_dir . '/conf.zip';
-		$backup_command = sprintf( 'cd %s && 7z u -mx=1 %s php', $conf_dir, $backup_file );
+		$this->archive_conf_dir( $backup_dir, 'php', 'u', 'PHP' );
+	}
 
-		$result = EE::launch( $backup_command );
+	/**
+	 * Add config/<name> to conf.zip as <name>/, storing the symlinks in it as links.
+	 *
+	 * @param string $backup_dir Backup dir.
+	 * @param string $name       'nginx' or 'php'.
+	 * @param string $command    7z command: 'a' or 'u'.
+	 * @param string $label      Name in the messages.
+	 */
+	private function archive_conf_dir( $backup_dir, $name, $command, $label ) {
+		$backup_file = $backup_dir . '/conf.zip';
+		$config      = EE_ROOT_DIR . '/sites/' . $this->site_data['site_url'] . '/config/' . $name;
+		$real        = realpath( $config );
 
+		// Skipped as before (7z only warned), but no longer silently.
+		if ( false === $real || ! is_dir( $real ) ) {
+			EE::warning( sprintf( 'Skipping the %s configuration: %s is missing or not a directory, so the backup does not include it.', $label, $config ) );
+
+			return;
+		}
+
+		// -snl: 7-Zip 23+ follows links by default, so a link the container puts in its config volume would pull host files in.
+		// config/<name> is itself a link to the volume on Linux, which -snl would store as is: archive the real dir and rename it.
+		$archive = sprintf( '7z %s -snl -mx=1 %s %s', $command, escapeshellarg( $backup_file ), escapeshellarg( basename( $real ) ) );
+		$result  = EE::launch( sprintf( 'cd %s && %s', escapeshellarg( dirname( $real ) ), $archive ) );
 		// 7z exit codes: 0=success, 1=warning (non-fatal), 2+=fatal error
-		if ( $result->return_code >= 2 || ! $this->fs->exists( $backup_file ) ) {
+		$ok = $result->return_code < 2 && $this->fs->exists( $backup_file );
+		// A failed rename would leave the entries under the volume's dir name, where restore doesn't look.
+		if ( $ok && basename( $real ) !== $name ) {
+			$rename = sprintf( '7z rn %s %s %s', escapeshellarg( $backup_file ), escapeshellarg( basename( $real ) ), escapeshellarg( $name ) );
+			$ok     = 0 === EE::launch( $rename )->return_code;
+		}
+
+		if ( ! $ok ) {
 			$this->capture_error(
-				'Failed to create PHP configuration backup archive',
+				sprintf( 'Failed to create %s configuration backup archive', $label ),
 				self::ERROR_TYPE_FILESYSTEM,
 				3002
 			);
-			EE::error( 'Failed to create PHP configuration backup archive. Please check disk space and file permissions.' );
+			EE::error( sprintf( 'Failed to create %s configuration backup archive. Please check disk space and file permissions.', $label ) );
 		}
 
 		$this->verify_archive_integrity( $backup_file );
@@ -3958,10 +3970,42 @@ DEALLOCATE PREPARE ee_stmt;
 		$restore_command = sprintf( 'cd %s && unzip -o conf.zip < /dev/null', escapeshellarg( $backup_dir ) );
 		$this->exec_or_fail( $restore_command, 'Failed to extract the configuration from the backup.' );
 
-		if ( $this->fs->exists( $backup_dir . '/nginx' ) ) {
-			$restore_command = sprintf( 'rsync -a %s %s', escapeshellarg( $backup_dir . '/nginx/' ), escapeshellarg( EE_ROOT_DIR . '/sites/' . $this->site_data['site_url'] . '/config/nginx/' ) );
+		$source = $backup_dir . '/nginx';
+		clearstatcache( true );
+		// Some 7-Zip versions store config/nginx itself as a link, which points back at the live volume.
+		if ( is_link( $source ) ) {
+			EE::warning( 'Could not restore the nginx config: the backup holds a symlink instead of it.' );
+		} elseif ( is_dir( $source ) ) {
+			// Never recreated in the site's config, where root would follow them; EE puts no symlinks there.
+			$links = $this->list_links_below( $source );
+			if ( $links ) {
+				$shown = implode( ', ', array_slice( $links, 0, 10 ) ) . ( count( $links ) > 10 ? ', ...' : '' );
+				EE::warning( sprintf( 'Not restoring %d symlink(s) the backup holds in config/nginx: %s.', count( $links ), $shown ) );
+			}
+			$target          = EE_ROOT_DIR . '/sites/' . $this->site_data['site_url'] . '/config/nginx/';
+			$restore_command = sprintf( 'rsync -a --no-links %s %s', escapeshellarg( $source . '/' ), escapeshellarg( $target ) );
 			$this->exec_or_fail( $restore_command, 'Failed to restore the nginx configuration.' );
 		}
+	}
+
+	/**
+	 * Symlinks below a directory, without following any.
+	 *
+	 * @param string $dir Directory.
+	 *
+	 * @return string[] Paths relative to $dir, control characters escaped.
+	 */
+	private function list_links_below( $dir ) {
+		$links = [];
+		$tree  = new \RecursiveDirectoryIterator( $dir, \FilesystemIterator::SKIP_DOTS );
+		$files = new \RecursiveIteratorIterator( $tree, \RecursiveIteratorIterator::SELF_FIRST, \RecursiveIteratorIterator::CATCH_GET_CHILD );
+		foreach ( $files as $path => $file ) {
+			if ( $file->isLink() ) {
+				$links[] = addcslashes( substr( $path, strlen( $dir ) + 1 ), "\0..\37\177" );
+			}
+		}
+
+		return $links;
 	}
 
 
